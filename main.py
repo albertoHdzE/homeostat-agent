@@ -1,6 +1,8 @@
 import os
 import argparse
+import contextlib
 import json
+import re
 import sys
 import sqlite3
 import base64
@@ -82,6 +84,9 @@ KEY_CAPTURE = "c"
 KEY_PROCESS = "p"
 KEY_QUIT = "q"
 KEY_BACKEND = "b"
+KEY_LOAD = "l"
+KEY_EXPLAIN = "e"
+KEY_DIRECTIVE = "i"
 
 PLAY_LOCAL = False
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
@@ -97,18 +102,14 @@ USE_JSON_RESPONSE_FORMAT = True
 # Online solver backends, cycled at runtime with F10 (terminal mode: "b").
 # "claude" / "openai" run headless Claude Code / Codex CLI on the logged-in
 # subscriptions (no API keys).
-ONLINE_BACKENDS = ("deepseek", "claude", "openai")
-# F10 cycles the solvers plus "explain": a tutor mode that explains the problem
-# and what went wrong in plain words, without producing a solution.
-# "database" replays a stored problem: F7 opens a picker (problem, then mode).
-F10_MODES = ONLINE_BACKENDS + ("explain", "database")
-REPLAY_MODES = ONLINE_BACKENDS + ("explain",)
-EXPLAIN_BACKEND = os.getenv("HOMEOSTAT_EXPLAIN_BACKEND", "claude").strip().lower()
-if EXPLAIN_BACKEND not in ONLINE_BACKENDS:
-    EXPLAIN_BACKEND = "claude"
-DEFAULT_ONLINE_BACKEND = os.getenv("HOMEOSTAT_LLM_BACKEND", "deepseek").strip().lower()
+# Order = priority: the first entry is the startup default, F10 cycles onward.
+ONLINE_BACKENDS = ("claude", "openai", "deepseek")
+# Key roles: F6 = source (tap capture / double-tap load from DB),
+# F7 = action (tap process / double-tap explain), F9 = directive, F10 = model.
+F10_MODES = ONLINE_BACKENDS
+DEFAULT_ONLINE_BACKEND = os.getenv("HOMEOSTAT_LLM_BACKEND", ONLINE_BACKENDS[0]).strip().lower()
 if DEFAULT_ONLINE_BACKEND not in F10_MODES:
-    DEFAULT_ONLINE_BACKEND = "deepseek"
+    DEFAULT_ONLINE_BACKEND = ONLINE_BACKENDS[0]
 # HOMEOSTAT_-prefixed: Claude Code itself exports CLAUDE_* vars (e.g. CLAUDE_EFFORT).
 CLAUDE_MODEL = os.getenv("HOMEOSTAT_CLAUDE_MODEL", "claude-opus-5-5")
 # Same depth as DeepSeek's "high" so the two are compared like for like.
@@ -138,6 +139,19 @@ MAX_RETRIES_LLM = 2
 MAX_SOLUTION_ATTEMPTS = 4
 EXTRA_SOLUTION_ATTEMPTS = 2
 HOTKEY_DEBOUNCE_SECONDS = 0.35
+# F6/F7 double-tap: a second press within this window selects the alternate
+# action; a single tap fires once the window expires. Presses closer than the
+# dedupe gap are treated as one physical press.
+# Key -> (tap action, alternate action). One table for the status panel and
+# the startup line; F10's alternate is the next model, filled in at runtime.
+HOTKEY_ROLES = (
+    ("F6", "Capture", "Load"),
+    ("F7", "Process", "Explain"),
+    ("F8", "Quit", ""),
+    ("F9", "Directive", ""),
+)
+DOUBLE_TAP_WINDOW_SECONDS = 0.4
+DOUBLE_TAP_DEDUPE_SECONDS = 0.06
 
 
 def _debug_report(hypothesis_id: str, location: str, msg: str,
@@ -209,6 +223,40 @@ def _debug_hotkey_report(hypothesis_id: str, location: str, msg: str,
 def should_use_terminal_control_mode() -> bool:
     requested = (os.getenv("FULLTEST_TERMINAL_CONTROL") or "").strip().lower()
     return requested in {"1", "true", "yes"}
+
+
+class DoubleTapResolver:
+    """Turns raw presses of one key into a single- or double-tap action.
+    A single tap fires after DOUBLE_TAP_WINDOW_SECONDS; a second press inside
+    the window cancels it and fires the double-tap action instead."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self._emit = emit
+        self._lock = threading.Lock()
+        self._pending: Dict[str, threading.Timer] = {}
+        self._last_press: Dict[str, float] = {}
+
+    def press(self, key: str, single: str, double: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_press.get(key, -1.0) < DOUBLE_TAP_DEDUPE_SECONDS:
+                return
+            self._last_press[key] = now
+            timer = self._pending.pop(key, None)
+            if timer is None:
+                timer = threading.Timer(DOUBLE_TAP_WINDOW_SECONDS, self._fire,
+                                        args=(key, single))
+                timer.daemon = True
+                self._pending[key] = timer
+                timer.start()
+                return
+            timer.cancel()
+        self._emit(double)
+
+    def _fire(self, key: str, action: str) -> None:
+        with self._lock:
+            self._pending.pop(key, None)
+        self._emit(action)
 
 
 class MacOSHotkeyMonitor:
@@ -286,6 +334,9 @@ class MacOSHotkeyMonitor:
             if event_type != Quartz.kCGEventKeyDown:
                 return event
             action = self._event_action(Quartz, event)
+            if action is not None and Quartz.CGEventGetIntegerValueField(
+                    event, Quartz.kCGKeyboardEventAutorepeat):
+                return None  # held key: suppress, but do not fire again
             if action is not None:
                 try:
                     self._on_hotkey(action)
@@ -670,6 +721,24 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_user_directives_session
                 ON user_directives(session_id, status, created_at);
             """)
+            had_explanations = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='explanations'"
+            ).fetchone() is not None
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS explanations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                backend TEXT,
+                model TEXT,
+                explanation_text TEXT NOT NULL,
+                FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_explanations_question
+                ON explanations(question_id, created_at);
+            """)
+            if not had_explanations:
+                self._import_legacy_explanations(conn)
 
     def create_question(self, session_id: str, screenshots_json: str) -> int:
         with self._connect() as conn:
@@ -745,12 +814,55 @@ class Database:
             )
             return cur.lastrowid
 
+    @staticmethod
+    def _import_legacy_explanations(conn: sqlite3.Connection) -> None:
+        """One-time, additive: earlier explain runs were stored as question rows
+        (correctness='EXPLAINED', note '[replay of #N via explain]'). Copy each
+        into `explanations`, linked to the problem it explains. Rows untouched."""
+        rows = conn.execute(
+            """SELECT id, created_at, proposed_answer, status_note FROM questions
+               WHERE correctness = 'EXPLAINED' AND proposed_answer IS NOT NULL""").fetchall()
+        for row in rows:
+            note = row["status_note"] or ""
+            target = row["id"]
+            if note.startswith("[replay of #"):
+                ref = note[len("[replay of #"):].split(" ", 1)[0]
+                if ref.isdigit():
+                    target = int(ref)
+            conn.execute(
+                """INSERT INTO explanations (question_id, created_at, backend, model,
+                   explanation_text) VALUES (?, ?, ?, ?, ?)""",
+                (target, row["created_at"], "legacy", f"imported from question #{row['id']}",
+                 row["proposed_answer"]))
+
+    def add_explanation(self, question_id: int, backend: str, model: str,
+                        text: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """INSERT INTO explanations (question_id, created_at, backend, model,
+                   explanation_text) VALUES (?, ?, ?, ?, ?)""",
+                (question_id, datetime.now(timezone.utc).isoformat(), backend, model, text))
+            eid = cur.lastrowid
+        ProvenanceLedger.record("explanation_saved", {
+            "explanation_id": eid, "question_id": question_id,
+            "backend": backend, "model": model})
+        return eid
+
+    def get_explanations(self, question_id: int) -> List[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM explanations WHERE question_id = ? ORDER BY id",
+                (question_id,)).fetchall()
+
     def list_questions(self) -> List[sqlite3.Row]:
         with self._connect() as conn:
             return conn.execute(
-                """SELECT id, created_at, problem_type, state, correctness,
-                          full_question, raw_question_text, screenshots_json
-                   FROM questions ORDER BY id DESC""").fetchall()
+                """SELECT q.id, q.created_at, q.problem_type, q.state, q.correctness,
+                          q.full_question, q.raw_question_text, q.screenshots_json,
+                          q.status_note,
+                          (SELECT COUNT(*) FROM explanations e WHERE e.question_id = q.id)
+                              AS n_explanations
+                   FROM questions q ORDER BY q.id DESC""").fetchall()
 
     def get_question(self, question_id: int) -> Optional[sqlite3.Row]:
         with self._connect() as conn:
@@ -886,9 +998,159 @@ class MultipleChoiceAnswer(pydantic.BaseModel):
     answer: List[int]
 
 
+class SolutionBreakdown(pydantic.BaseModel):
+    """Learning header: the followed logic, how the problem was split into
+    smaller components, and what to watch out for (errors, contradictions,
+    traps, malformed input) in English and Spanish. Code itself stays English."""
+    logic_en: str = ""
+    components_en: List[str] = pydantic.Field(default_factory=list)
+    watch_out_en: List[str] = pydantic.Field(default_factory=list)
+    logic_es: str = ""
+    components_es: List[str] = pydantic.Field(default_factory=list)
+    watch_out_es: List[str] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("components_en", "components_es",
+                              "watch_out_en", "watch_out_es", mode="before")
+    @classmethod
+    def _coerce_list(cls, value: Any) -> List[str]:
+        # A malformed learning header must never cost a solving attempt.
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [ln.strip() for ln in value.splitlines() if ln.strip()]
+        return [str(v) for v in value]
+
+
+# Prompt fragment shared by every solver prompt that returns a breakdown.
+BREAKDOWN_PROMPT_FIELD = """  "breakdown": {
+    "logic_en": "ENGLISH, 2-4 short everyday sentences: the idea behind the solution and why it works",
+    "components_en": ["ENGLISH: one short step per smaller sub-problem the challenge was split into, in solving order"],
+    "watch_out_en": ["ENGLISH: each error, contradiction, trap or malformed part found in the question; [] if none"],
+    "logic_es": "the same idea, in natural everyday SPANISH",
+    "components_es": ["the same steps, in SPANISH, same order and count"],
+    "watch_out_es": ["the same warnings, in SPANISH, same order and count"]
+  }"""
+BREAKDOWN_PROMPT_RULES = """- breakdown is for LEARNING. The reader may be a TOTAL BEGINNER who must finish able to
+  explain the solution in their own words. Write it as if guiding a curious child along the
+  reasoning path:
+  * everyday words and short sentences; one idea per sentence; no filler, not verbose.
+  * avoid jargon. If a technical term is unavoidable (e.g. "prefix sum"), explain it in a few
+    plain words the first time, ideally with a tiny everyday comparison or a mini example
+    using the problem's own data.
+  * logic answers WHY the approach works, not only WHAT the code does.
+  * each step in components says what we do and why we need it, in one or two short sentences.
+- watch_out: examine the question critically. List anything wrong or tricky: typos or
+  impossible values, contradictions between text/examples/tests, trick details that are easy
+  to miss (edge cases, off-by-one, wrap-around, hidden limits), and parts that look garbled
+  or malformed (likely OCR damage). For each one say what it is and how the solution treats
+  it (which reading you assumed). These warnings NEVER stop you: always deliver the best
+  answer under the most reasonable reading. Use [] when there is genuinely nothing.
+  watch_out is about the QUESTION only: never mention previous attempts, test runs,
+  sandbox/stdin errors or anything about this tool; the learner never sees those.
+- English and Spanish sections must say the same thing; Spanish must sound natural, not a
+  word-by-word translation. Use correct Spanish accents and punctuation (á é í ó ú ñ ¿ ¡).
+  Names that come from the problem or code (function names, parameters like `roll`) are kept
+  as-is in both languages, written in backticks, never translated.
+- Only the breakdown is bilingual. Code, identifiers and code comments stay in English.
+- Do NOT put the breakdown inside the code yourself; it is inserted automatically.
+"""
+
+BREAKDOWN_BEGIN = "=== APPROACH / ENFOQUE ==="
+BREAKDOWN_END = "=== END APPROACH / FIN DEL ENFOQUE ==="
+
+
+def strip_breakdown_header(code: str) -> str:
+    """Remove a previously inserted breakdown block (so re-generations never
+    stack two headers)."""
+    lines = code.splitlines(keepends=True)
+    begin = next((i for i, ln in enumerate(lines) if BREAKDOWN_BEGIN in ln), None)
+    if begin is None:
+        return code
+    end = next((i for i in range(begin, len(lines)) if BREAKDOWN_END in lines[i]), None)
+    if end is None:
+        return code
+    rest = lines[end + 1:]
+    if rest and not rest[0].strip():
+        rest = rest[1:]
+    return "".join(lines[:begin] + rest)
+
+
+def render_breakdown(breakdown: Optional[SolutionBreakdown], as_comment: bool = True,
+                     width: int = 88) -> str:
+    """Bilingual (EN/ES) learning header: Python `#` comments for code (every
+    solution is executed as Python), plain lines for text answers. Empty
+    string when there is nothing to show."""
+    if breakdown is None or not any(breakdown.model_dump().values()):
+        return ""
+    lead = "# " if as_comment else ""
+    body_width = max(40, width - len(lead))
+    out: List[str] = [lead + BREAKDOWN_BEGIN]
+
+    def numbered(label: str, items: List[str]) -> None:
+        if not items:
+            return
+        out.append(lead + label + ":")
+        for n, item in enumerate(items, 1):
+            out.extend(lead + ln for ln in textwrap.wrap(
+                item, width=body_width, initial_indent=f"  {n}. ",
+                subsequent_indent=" " * (len(str(n)) + 4)))
+
+    def section(title: str, logic_label: str, logic: str, split_label: str,
+                components: List[str], watch_label: str, watch_out: List[str]) -> None:
+        out.append(lead + title)
+        if logic:
+            out.extend(lead + ln for ln in textwrap.wrap(
+                f"{logic_label}: {logic}", width=body_width))
+        numbered(split_label, components)
+        numbered(watch_label, watch_out)
+
+    section("[EN] APPROACH", "Idea", breakdown.logic_en,
+            "Step by step (how the problem was split)", breakdown.components_en,
+            "Watch out (errors, contradictions, traps)", breakdown.watch_out_en)
+    out.append(lead + "-" * min(40, body_width))
+    section("[ES] ENFOQUE", "Idea", breakdown.logic_es,
+            "Paso a paso (cómo se dividió el problema)", breakdown.components_es,
+            "Cuidado (errores, contradicciones, trampas)", breakdown.watch_out_es)
+    out.append(lead + BREAKDOWN_END)
+    return "\n".join(ln.rstrip() for ln in out) + "\n"
+
+
+def prepend_breakdown(code: str, breakdown: Optional[SolutionBreakdown],
+                      as_comment: bool = True) -> str:
+    """Put the bilingual header at the top of `code`, keeping a shebang or a
+    Python encoding declaration on its required first lines. For code, the
+    header can never be the reason a solution fails to compile: if the bare
+    code compiles and the headed one does not, the bare code is returned."""
+    code = strip_breakdown_header(code)
+    header = render_breakdown(breakdown, as_comment)
+    if not header:
+        return code
+    lines = code.splitlines(keepends=True)
+    keep = 0
+    if lines and lines[0].startswith("#!"):
+        keep = 1
+    if len(lines) > keep and re.match(r"^[ \t\f]*#.*?coding[:=]", lines[keep]):
+        keep += 1
+    headed = "".join(lines[:keep]) + header + "\n" + "".join(lines[keep:])
+    if as_comment and not _compiles(headed) and _compiles(code):
+        ProvenanceLedger.record("breakdown_header_dropped",
+                                {"reason": "header broke compilation"})
+        return code
+    return headed
+
+
+def _compiles(code: str) -> bool:
+    try:
+        compile(code, "<solution>", "exec")
+        return True
+    except (SyntaxError, ValueError):
+        return False
+
+
 class SingleSolutionCode(pydantic.BaseModel):
     solution_code: str
     explanation: str
+    breakdown: Optional[SolutionBreakdown] = None
     programming_language: str
     suggested_test_code: Optional[str] = None
     architecture_notes: Optional[str] = None
@@ -1221,11 +1483,6 @@ class LLMClient:
 
     @classmethod
     def online_backend_label(cls) -> str:
-        if cls.online_backend == "database":
-            return "DATABASE mode: F7 picks a stored problem, then a mode"
-        if cls.online_backend == "explain":
-            name, model, effort = ONLINE_BACKEND_SPECS[EXPLAIN_BACKEND]
-            return f"EXPLAIN mode, no solutions (via {name} {model}, effort={effort})"
         name, model, effort = ONLINE_BACKEND_SPECS[cls.online_backend]
         return f"{name} {model} (effort={effort})"
 
@@ -1237,14 +1494,13 @@ class LLMClient:
 
     @classmethod
     def hotkey_menu(cls, bold: bool = False) -> str:
-        """Hotkey menu in key order F6..F10; F10 shows the current and next mode."""
+        """One-line hotkey menu in key order F6..F10 (from HOTKEY_ROLES)."""
         b, r = ("\033[1m", "\033[0m") if bold else ("", "")
-        return (f"{b}{CAPTURE_LABEL}{r}=Capture  "
-                f"{b}{PROCESS_LABEL}{r}=Process  "
-                f"{b}{QUIT_LABEL}{r}=Quit  "
-                f"{b}{DIRECTIVE_LABEL}{r}=Directive  "
-                f"{b}{BACKEND_LABEL}{r}=now:[{cls.online_backend}], "
-                f"next:[{cls.next_online_backend()}]")
+        parts = [f"{b}{key}{r}={now}" + (f"/{alt}" if alt else "")
+                 for key, now, alt in HOTKEY_ROLES]
+        parts.append(f"{b}{BACKEND_LABEL}{r}=model now:[{cls.online_backend}], "
+                     f"next:[{cls.next_online_backend()}]")
+        return "  ".join(parts)
 
     @classmethod
     def toggle_online_backend(cls) -> str:
@@ -1397,8 +1653,6 @@ class LLMClient:
         """Single entry point for online calls: routes to the active backend
         and logs one comparable `llm_call_metrics` event per call."""
         backend = type(self).online_backend
-        if backend == "explain":
-            backend = EXPLAIN_BACKEND
         _, model, effort = ONLINE_BACKEND_SPECS[backend]
         call = {"deepseek": self._llm_deepseek, "claude": self._llm_claude,
                 "openai": self._llm_openai}[backend]
@@ -1796,6 +2050,7 @@ Return ONLY valid JSON matching this exact schema with no other text:
 {{
   "solution_code": "the fully correct solution",
   "explanation": "explanation of approach",
+{BREAKDOWN_PROMPT_FIELD},
   "programming_language": "{lang}",
   "suggested_test_code": "optional string containing a pytest-compatible test module exercising the solution thoroughly",
   "architecture_notes": "short note about the design choices that keep the solution extensible",
@@ -1824,6 +2079,7 @@ Important:
 - Only include project_files when extra support files are genuinely needed for the visible contract or for preserving previous verified structure.
 - suggested_test_code should normally be present. It must be pytest-compatible, self-contained, and verify correctness plus a few edge cases using only the visible requirements.
 - Make absolutely sure solution_code is correct and compiles/runs first try.
+{BREAKDOWN_PROMPT_RULES}
 """
         raw = ""
         for attempt in range(MAX_RETRIES_LLM + 1):
@@ -2027,6 +2283,13 @@ class CodeExecutor:
         except Exception:
             pass
 
+    @staticmethod
+    def _only_missing_stdin(stderr: str) -> bool:
+        """True when the run died only because stdin was empty (EOFError at
+        input()/readline-driven parsing), i.e. the code expects judge input."""
+        last = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), "")
+        return last.startswith("EOFError")
+
     @classmethod
     def run_python(cls, code: str,
                    test_code: Optional[str] = None,
@@ -2050,9 +2313,11 @@ class CodeExecutor:
             return False, f"[compile-check] SYNTAX ERROR at line {se.lineno}: {se.msg}\n{se.text}"
 
         try:
+            # stdin is empty on purpose: never read the agent's own terminal.
             run = subprocess.run(
                 [python_exe, str(script_path)],
                 cwd=str(tmpdir),
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True,
                 timeout=CODE_TIMEOUT_SECONDS,
                 preexec_fn=cls._set_limits,
@@ -2063,7 +2328,15 @@ class CodeExecutor:
             if run.stderr.strip():
                 combined_output_parts.append(f"[run stderr]\n{run.stderr}")
             if run.returncode != 0:
-                run_ok = False
+                if test_code and cls._only_missing_stdin(run.stderr):
+                    # Platform templates (HackerRank: `input()` in __main__)
+                    # read input the judge supplies. Running out of it here is
+                    # not a defect; the tests decide correctness.
+                    combined_output_parts.append(
+                        "[run] main block waits for judge-supplied stdin (empty here) "
+                        "-> not counted as a failure; pytest decides correctness")
+                else:
+                    run_ok = False
         except subprocess.TimeoutExpired:
             return False, "\n".join(combined_output_parts + [f"[run] TIMEOUT after {CODE_TIMEOUT_SECONDS}s"])
         except Exception as e:
@@ -2176,12 +2449,19 @@ class ConsoleFormatter:
               + (f"  \033[2m({note})\033[0m" if note else ""))
 
     @classmethod
-    def print_session_status(cls, num_images: int, mode_desc: str) -> None:
-        W = cls._width()
-        ready = "\033[1;32mREADY\033[0m" if num_images == 0 else \
-            f"\033[1;33m{num_images} IMAGE(S)\033[0m"
-        bar = f"[{ready}] {mode_desc}  |  {LLMClient.hotkey_menu(bold=True)}"
-        print("\r" + bar.ljust(W), end="", flush=True)
+    def print_hotkey_panel(cls, rows: List[Tuple[str, str, str, str]]) -> None:
+        """One line per key: status (green), now (white), next (yellow)."""
+        green, white, yellow, dim, reset = ("\033[32m", "\033[1;37m", "\033[33m",
+                                            "\033[2m", "\033[0m")
+        status_w = min(48, max(len(r[1]) for r in rows))
+        now_w = max(len(r[2]) for r in rows)
+        print()
+        for key, status, now, nxt in rows:
+            next_part = (f"next:[{yellow}{nxt}{reset}]" if nxt else f"{dim}next:[-]{reset}")
+            print(f"\033[1m{key:<4}{reset} "
+                  f"status:[{green}{status[:status_w]:<{status_w}}{reset}]  "
+                  f"now:[{white}{now:<{now_w}}{reset}]  {next_part}")
+        sys.stdout.flush()
 
     @classmethod
     def print_question_header(cls, qid: int, ptype: ProblemType,
@@ -2281,6 +2561,11 @@ class ExamPipeline:
         self.artifact_builder = AdaptiveArtifactBuilder(self.llm, self.db)
         self.shots = ScreenshotManager()
         self.session_images: List[CapturedImage] = []
+        # Loaded problem (None = new, not yet stored) and the directive kept
+        # loaded for it until changed/cleared or another problem is loaded.
+        self.current_qid: Optional[int] = None
+        self.loaded_shots = 0  # shots already stored with the loaded problem
+        self.loaded_directive: Optional[Dict[str, str]] = None
         self.session_id: str = datetime.now().strftime("%Y%m%dT%H%M%S") + \
             "-" + hashlib.md5(str(random.random()).encode()).hexdigest()[:6]
         # OCR runs on a dedicated worker so captures return instantly and the
@@ -2450,12 +2735,13 @@ class ExamPipeline:
         label = LLMClient.online_backend_label()
         print(f"\n\033[1;36m[BACKEND]\033[0m Online solver -> {label}")
         notify_user(f"Solver: {label}", "Homeostat backend")
-        ConsoleFormatter.print_session_status(
-            len(self.session_images), f"session={self.session_id[:12]}")
+        self._refresh_status()
 
     @staticmethod
-    def _cooked_input(prompt: str) -> str:
-        """input() that also works under terminal-control mode's raw tty."""
+    @contextlib.contextmanager
+    def _cooked_terminal():
+        """Line-buffered, echoing tty for prompts, even under terminal-control
+        mode's raw tty; restores the previous settings afterwards."""
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
         cooked = termios.tcgetattr(fd)
@@ -2463,11 +2749,17 @@ class ExamPipeline:
         cooked[1] |= termios.OPOST
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, cooked)
-            return input(prompt).strip()
-        except EOFError:
-            return ""
+            yield
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+    @classmethod
+    def _cooked_input(cls, prompt: str) -> str:
+        with cls._cooked_terminal():
+            try:
+                return input(prompt).strip()
+            except EOFError:
+                return ""
 
     def _images_for_stored_question(self, row: sqlite3.Row) -> Tuple[List[CapturedImage], str]:
         """Reload a stored problem's screenshots; fall back to its stored OCR text."""
@@ -2487,85 +2779,155 @@ class ExamPipeline:
                            "still on disk)")
         return [], "no screenshots or stored text"
 
-    def handle_replay_from_database(self) -> None:
+    # ------------------------------------------------------------------
+    # Loaded-problem workbench: F6 source, F9 directive, F10 model, F7 action
+    # ------------------------------------------------------------------
+    def _hotkey_rows(self) -> List[Tuple[str, str, str, str]]:
+        """Status signal per key, read from the live state and the database."""
+        shots = len(self.session_images)
+        row = self.db.get_question(self.current_qid) if self.current_qid is not None else None
+        n_expl = len(self.db.get_explanations(self.current_qid)) if row is not None else 0
+        if row is None:
+            f6 = f"new problem: {shots} captured" if shots else "empty: capture or load"
+            f7 = "not run yet"
+        else:
+            extra = shots - self.loaded_shots
+            f6 = f"loaded #{self.current_qid}: {self.loaded_shots} shot(s)" + (
+                f" +{extra} new" if extra > 0 else "")
+            f7 = f"#{self.current_qid} {row['state']}, {n_expl} explanation(s)"
+        d = self.loaded_directive
+        f9 = (f"{d['label']} loaded" if d else
+              f"none ({n_expl} explanation(s) available)" if n_expl else "none")
+        _, model, effort = ONLINE_BACKEND_SPECS[LLMClient.online_backend]
+        statuses = {"F6": f6, "F7": f7, "F8": "running", "F9": f9}
+        rows = [(key, statuses[key], now, alt) for key, now, alt in HOTKEY_ROLES]
+        rows.append((BACKEND_LABEL, f"{model}, effort {effort}",
+                     LLMClient.online_backend, LLMClient.next_online_backend()))
+        return rows
+
+    def _refresh_status(self) -> None:
+        ConsoleFormatter.print_hotkey_panel(self._hotkey_rows())
+
+    def _start_new_problem(self) -> None:
+        self.current_qid = None
+        self.session_images = []
+        self.loaded_shots = 0
+        self.loaded_directive = None
+
+    def handle_load_problem(self) -> None:
+        """F6 double-tap: load a stored problem (or start a new empty one)."""
         if not sys.stdin.isatty():
-            print("\n\033[1;33m[WARN]\033[0m Database mode requires an interactive terminal.")
+            print("\n\033[1;33m[WARN]\033[0m Loading a problem requires an interactive terminal.")
             return
         rows = self.db.list_questions()
-        if not rows:
-            print("\n\033[1;33m[INFO]\033[0m The database has no stored problems yet.")
-            return
-        print("\n\033[1;36m[DATABASE]\033[0m Stored problems (newest first):")
+        print("\n\033[1;36m[LOAD PROBLEM]\033[0m Stored problems (newest first):")
         for r in rows:
-            title = (r["full_question"] or "(not parsed)").strip().splitlines()[0][:70]
+            title = (r["full_question"] or "(not parsed)").strip().splitlines()[0][:60]
             when = (r["created_at"] or "")[:16].replace("T", " ")
             print(f"  #{r['id']:<4} {when}  {(r['problem_type'] or '?'):<15} "
-                  f"{r['state']:<12} {title}")
-        choice = self._cooked_input("Problem # to replay (empty = cancel): ").lstrip("#")
+                  f"{r['state']:<10} expl:{r['n_explanations']:<2} {title}")
+        print("  n     = new empty problem (next F6 captures start it)")
+        choice = self._cooked_input("Problem # to load, n = new, empty = cancel: ").lstrip("#").lower()
+        if choice == "n":
+            self._start_new_problem()
+            print("[INFO] New empty problem. Capture with F6, then F7.")
+            ProvenanceLedger.record("problem_loaded", {"question_id": None})
+            self._refresh_status()
+            return
         row = next((r for r in rows if choice.isdigit() and r["id"] == int(choice)), None)
         if row is None:
             print("[INFO] Cancelled." if not choice else f"[WARN] No problem #{choice}.")
-            return
-        print("Modes: " + "  ".join(f"{i}={m}" for i, m in enumerate(REPLAY_MODES, 1)))
-        pick = self._cooked_input("Mode number or name (empty = cancel): ").lower()
-        mode = (REPLAY_MODES[int(pick) - 1] if pick.isdigit() and 1 <= int(pick) <= len(REPLAY_MODES)
-                else pick if pick in REPLAY_MODES else None)
-        if mode is None:
-            print("[INFO] Cancelled." if not pick else f"[WARN] Unknown mode '{pick}'.")
+            self._refresh_status()
             return
         images, source = self._images_for_stored_question(row)
         if not images:
-            print(f"\n\033[1;31m[ERROR]\033[0m Problem #{row['id']}: {source}; cannot replay.")
+            print(f"\n\033[1;31m[ERROR]\033[0m Problem #{row['id']}: {source}; cannot load.")
+            self._refresh_status()
             return
-        print(f"\n\033[1;36m[REPLAY]\033[0m Problem #{row['id']} with mode [{mode}] from {source}")
-        saved_images, saved_mode = self.session_images, LLMClient.online_backend
-        LLMClient.online_backend = mode
-        try:
-            self.session_images = ScreenshotManager.mark_duplicates(images)
-            qid = self._run_pipeline()
-            new_row = self.db.get_question(qid)
-            note = (new_row["status_note"] if new_row else "") or ""
-            self.db.update_question(qid, status_note=f"[replay of #{row['id']} via {mode}] {note}".strip())
-            ProvenanceLedger.record("question_replayed", {
-                "source_question_id": row["id"], "new_question_id": qid,
-                "mode": mode, "source": source})
-            notify_user(f"Replay of #{row['id']} via {mode} -> question #{qid}",
-                        title="Homeostat Replay")
-        except Exception as e:
-            print(f"\n\033[1;31m[REPLAY ERROR]\033[0m {type(e).__name__}: {e}")
-            ProvenanceLedger.record("replay_error", {"source_question_id": row["id"],
-                                                     "mode": mode, "error": str(e)})
-        finally:
-            self.session_images, LLMClient.online_backend = saved_images, saved_mode
-            ConsoleFormatter.print_session_status(
-                len(self.session_images), f"session={self.session_id[:12]}")
+        self.current_qid = int(row["id"])
+        self.session_images = images
+        self.loaded_shots = len(images)
+        self.loaded_directive = None
+        print(f"\033[1;36m[LOADED]\033[0m Problem #{row['id']} from {source}; "
+              f"{row['n_explanations']} saved explanation(s). F6 adds captures, F7 processes, "
+              f"F7 x2 explains, F9 loads an explanation.")
+        ProvenanceLedger.record("problem_loaded", {"question_id": self.current_qid,
+                                                   "source": source})
+        self._refresh_status()
 
     def handle_add_directive(self) -> None:
+        """F9: load one of the loaded problem's explanations, type a directive, or clear."""
         if not sys.stdin.isatty():
             print(
                 f"\n\033[1;33m[WARN]\033[0m {DIRECTIVE_LABEL} requires an interactive terminal."
             )
             return
-        directive_text = self._prompt_multiline_input(
-            "Enter extra requirements, feedback, or guidance for the next processing run."
-        )
-        if not directive_text:
-            print("\n\033[2m[INFO] No directive captured.\033[0m")
-            return
-        directive_id = self.db.add_user_directive(self.session_id, directive_text)
+        explanations = (self.db.get_explanations(self.current_qid)
+                        if self.current_qid is not None else [])
+        current = self.loaded_directive["label"] if self.loaded_directive else "none"
+        print(f"\n\033[1;36m[DIRECTIVE]\033[0m Loaded now: [{current}]")
+        if self.current_qid is None:
+            print("  (no stored problem loaded, so no saved explanations to choose from)")
+        for i, e in enumerate(explanations, 1):
+            when = (e["created_at"] or "")[:16].replace("T", " ")
+            first = next((ln for ln in e["explanation_text"].splitlines()
+                          if ln.strip() and ln.strip().upper() != ln.strip()), "")[:60]
+            print(f"  E{i:<3} {when}  {e['model'] or e['backend']:<24} {first}")
+        print("  t     = type a new directive")
+        print("  c     = clear the loaded directive")
+        choice = self._cooked_input("Choice (E#, t, c, empty = cancel): ").lower().lstrip("e")
+        if choice == "t":
+            with self._cooked_terminal():
+                text = self._prompt_multiline_input(
+                    "Enter extra requirements, feedback, or guidance for the loaded problem.")
+            if not text:
+                print("\n\033[2m[INFO] No directive captured.\033[0m")
+            else:
+                directive_id = self._save_directive(text)
+                self.loaded_directive = {"label": f"typed #{directive_id}", "text": text,
+                                         "source": f"user:{directive_id}"}
+        elif choice == "c":
+            self.loaded_directive = None
+            print("[INFO] Directive cleared.")
+        elif choice.isdigit() and 1 <= int(choice) <= len(explanations):
+            e = explanations[int(choice) - 1]
+            self.loaded_directive = {
+                "label": f"E{choice} of #{self.current_qid}",
+                "text": (f"Tutor explanation of this problem (diagnosis of a previous "
+                         f"attempt; use it as guidance):\n{e['explanation_text']}"),
+                "source": f"explanation:{e['id']}",
+            }
+            print(f"\033[1;32m[DIRECTIVE LOADED]\033[0m E{choice} stays loaded for every "
+                  f"{PROCESS_LABEL} until changed or cleared.")
+        elif choice:
+            print(f"[WARN] Unknown choice '{choice}'.")
+        else:
+            print("[INFO] Cancelled.")
+        if self.loaded_directive:
+            ProvenanceLedger.record("directive_loaded", {
+                "question_id": self.current_qid, "source": self.loaded_directive["source"]})
+        self._refresh_status()
+
+    def _save_directive(self, directive_text: str, source: str = "user") -> int:
+        """Single owner for storing a typed F9 directive (kept for the record)."""
+        directive_id = self.db.add_user_directive(self.session_id, directive_text,
+                                                  status="loaded")
         ProvenanceLedger.record(
             "user_directive_added",
             {
                 "session_id": self.session_id,
                 "directive_id": directive_id,
+                "source": source,
                 "text_preview": directive_text[:300],
             },
         )
-        notify_user("Directive saved for the next processing run.",
-                    title="Homeostat Directive Saved")
+        notify_user("Directive loaded for the current problem.",
+                    title="Homeostat Directive Loaded")
         print(
-            f"\n\033[1;32m[DIRECTIVE SAVED]\033[0m Stored note #{directive_id} for the next process step."
+            f"\n\033[1;32m[DIRECTIVE LOADED]\033[0m Typed note #{directive_id} stays loaded "
+            f"until changed or cleared."
         )
+        return directive_id
 
     def _handle_clarifications(self, qid: int, parsed: ParsedQuestion) -> ParsedQuestion:
         questions = parsed.clarification_questions or []
@@ -2612,10 +2974,6 @@ class ExamPipeline:
     # Keyboard handlers
     # ------------------------------------------------------------------
     def handle_capture(self) -> None:
-        if LLMClient.online_backend == "database":
-            print(f"\n\033[1;33m[INFO]\033[0m Database mode: capture is off. "
-                  f"{PROCESS_LABEL} picks a stored problem; {BACKEND_LABEL} changes mode.")
-            return
         try:
             # #region debug-point E:handle-capture-entry
             _debug_hotkey_report(
@@ -2632,14 +2990,16 @@ class ExamPipeline:
                 f"Captured #{len(self.session_images)} ({img.file_path.name})",
                 title="Homeostat Capture",
             )
-            ConsoleFormatter.print_session_status(
-                len(self.session_images),
-                f"session={self.session_id[:12]}")
+            self._refresh_status()
         except Exception as e:
             print(f"\n\033[1;31m[CAPTURE ERROR]\033[0m {e}")
             ProvenanceLedger.record("capture_error", {"error": str(e)})
 
-    def handle_process(self) -> None:
+    def handle_explain(self) -> None:
+        """F7 double-tap: explain the loaded problem (saved to its explanations)."""
+        self.handle_process(action="explain")
+
+    def handle_process(self, action: str = "process") -> None:
         # #region debug-point E:handle-process-entry
         _debug_hotkey_report(
             "E",
@@ -2648,9 +3008,6 @@ class ExamPipeline:
             {"session_image_count_before": len(self.session_images)},
         )
         # #endregion
-        if LLMClient.online_backend == "database":
-            self.handle_replay_from_database()
-            return
         if not self.session_images:
             notify_user("No screenshots captured yet.", title="Homeostat Warning")
             print(f"\n\033[1;33m[WARN]\033[0m Press {CAPTURE_LABEL} first to capture at least one screenshot.")
@@ -2694,12 +3051,12 @@ class ExamPipeline:
                 f"Processing {len(self.session_images)} shot(s) ({num_unique} unique)...",
                 title="Homeostat AI Processing",
             )
-            qid = self._run_pipeline()
-            self.session_images = []
-            notify_user(f"Question #{qid} complete.",
+            qid = self._run_pipeline(action)
+            self.loaded_shots = len(self.session_images)
+            # The problem stays loaded: capture more, explain, or process again.
+            notify_user(f"Problem #{qid}: {action} complete.",
                         title="Homeostat Complete")
-            ConsoleFormatter.print_session_status(
-                0, f"session={self.session_id[:12]} | last Q=#{qid}")
+            self._refresh_status()
         except Exception as e:
             print(f"\n\033[1;31m[PROCESS ERROR]\033[0m {type(e).__name__}: {e}")
             import traceback
@@ -2729,8 +3086,7 @@ class ExamPipeline:
         )
         print(f"\n[INFO] Processing screenshots from {directory} ({len(self.session_images)} files, {num_unique} unique)")
         qid = self._run_pipeline()
-        ConsoleFormatter.print_session_status(
-            0, f"session={self.session_id[:12]} | last Q=#{qid}")
+        self._refresh_status()
         return qid
 
     def run_terminal_control_mode(self) -> None:
@@ -2739,12 +3095,10 @@ class ExamPipeline:
 
         print(
             "\n[INFO] Terminal control mode enabled. "
-            "Use single-key controls: c to capture, p to process, b to flip backend, q to quit."
+            "Use single-key controls: c capture, l load problem, p process, e explain, "
+            "i directive, b next model, q quit."
         )
-        ConsoleFormatter.print_session_status(
-            len(self.session_images),
-            f"session={self.session_id[:12]} | terminal-controls"
-        )
+        self._refresh_status()
 
         fd = sys.stdin.fileno()
         previous_terminal_settings = termios.tcgetattr(fd)
@@ -2757,8 +3111,14 @@ class ExamPipeline:
                     raise KeyboardInterrupt
                 if command == KEY_CAPTURE:
                     self.handle_capture()
+                elif command == KEY_LOAD:
+                    self.handle_load_problem()
                 elif command == KEY_PROCESS:
                     self.handle_process()
+                elif command == KEY_EXPLAIN:
+                    self.handle_explain()
+                elif command == KEY_DIRECTIVE:
+                    self.handle_add_directive()
                 elif command == KEY_BACKEND:
                     self.handle_toggle_backend()
                 elif command == KEY_QUIT:
@@ -2771,7 +3131,9 @@ class ExamPipeline:
     # ------------------------------------------------------------------
     # Pipeline stages
     # ------------------------------------------------------------------
-    def _run_pipeline(self) -> int:
+    def _run_pipeline(self, action: str = "process") -> int:
+        """Run the loaded problem: action 'process' solves, 'explain' explains.
+        Results stay attached to the loaded problem id (created on first run)."""
         images_json = json.dumps([
             {"index": im.index, "path": str(im.file_path),
              "timestamp": im.timestamp, "phash": im.phash,
@@ -2779,7 +3141,17 @@ class ExamPipeline:
              "ocr_len": len(im.ocr_text)}
             for im in self.session_images
         ])
-        qid = self.db.create_question(self.session_id, images_json)
+        existing = (self.db.get_question(self.current_qid)
+                    if self.current_qid is not None else None)
+        snapshot: Optional[Dict[str, Any]] = None
+        if existing is not None:
+            qid = int(existing["id"])
+            snapshot = {k: existing[k] for k in
+                        ("state", "correctness", "proposed_answer", "status_note")}
+            self.db.update_question(qid, screenshots_json=images_json)
+        else:
+            qid = self.db.create_question(self.session_id, images_json)
+            self.current_qid = qid
         # #region debug-point E:pipeline-start
         _debug_report(
             "E",
@@ -2814,9 +3186,14 @@ class ExamPipeline:
                 QuestionState.ERROR_PARSE, "UNCHECKED", str(e))
             return qid
 
-        pending_directives = self.db.get_pending_user_directives(self.session_id)
+        pending_directives: List[Dict[str, str]] = (
+            [{"directive_text": self.loaded_directive["text"]}]
+            if self.loaded_directive else [])
         if pending_directives:
             parsed = self._attach_pending_directives(parsed, pending_directives)
+            ProvenanceLedger.record("directive_applied", {
+                "question_id": qid, "action": action,
+                "source": self.loaded_directive["source"]})
 
         raw_text = "\n".join(i.ocr_text for i in self.session_images)
         self.db.update_question(
@@ -2846,9 +3223,13 @@ class ExamPipeline:
                 metadata_json=json.dumps(self._parsed_metadata(parsed)),
             )
 
-        # Dispatch by type (explain mode replaces solving with a tutor explanation)
-        if LLMClient.online_backend == "explain":
+        # Dispatch: explain replaces solving with a tutor explanation
+        if action == "explain":
             final_state, correctness, note = self._stage_explain(qid, parsed)
+            if snapshot is not None:
+                # Explaining must not overwrite the problem's solve result.
+                self.db.update_question(qid, **snapshot)
+                final_state = QuestionState[snapshot["state"]]
         elif parsed.problem_type == ProblemType.MULTIPLE_CHOICE:
             final_state, correctness, note = self._stage_mc(qid, parsed)
         elif parsed.problem_type == ProblemType.PROGRAMMING:
@@ -2857,10 +3238,6 @@ class ExamPipeline:
         else:
             final_state, correctness, note = self._stage_general_text(qid, parsed)
 
-        self.db.mark_user_directives_consumed(
-            [int(row["id"]) for row in pending_directives],
-            qid,
-        )
         ConsoleFormatter.print_summary(
             qid, parsed.problem_type, final_state, correctness, note)
         return qid
@@ -3034,7 +3411,10 @@ class ExamPipeline:
             if not artifact_test_code and session_context.previous_verified_test_code:
                 artifact_test_code = session_context.previous_verified_test_code
 
-            candidate = CodeVersion(attempt, solution.solution_code)
+            # The bilingual learning header goes in BEFORE execution, so the
+            # code that is verified is exactly the code that is delivered.
+            candidate = CodeVersion(attempt, prepend_breakdown(
+                solution.solution_code, solution.breakdown))
 
             if attempt == 1:
                 self.db.set_state(qid, QuestionState.TESTING)
@@ -3167,7 +3547,11 @@ Question:
 
 Return ONLY valid JSON of the form:
 {{"solution_text": "...your full answer here, as plain text with line breaks as \\n...",
-  "explanation": "one sentence describing the approach"}}
+  "explanation": "one sentence describing the approach",
+{BREAKDOWN_PROMPT_FIELD}}}
+
+Rules:
+{BREAKDOWN_PROMPT_RULES}
 """
         try:
             if PLAY_LOCAL:
@@ -3177,6 +3561,11 @@ Return ONLY valid JSON of the form:
             obj = json.loads(raw) if isinstance(raw, str) else raw
             solution = obj.get("solution_text", str(obj))
             explanation = obj.get("explanation", "")
+            try:
+                breakdown = SolutionBreakdown.model_validate(obj.get("breakdown") or {})
+            except pydantic.ValidationError:
+                breakdown = None
+            solution = prepend_breakdown(solution, breakdown, as_comment=False)
         except Exception as e:
             self.db.set_state(qid, QuestionState.ERROR_ANSWER)
             self.db.update_question(qid, status_note=f"text answer failed: {e}")
@@ -3272,15 +3661,17 @@ Return ONLY valid JSON of the form:
         print(ConsoleFormatter._box(explanation_text.splitlines() or ["(no text)"],
                                     title=" EXPLANATION (no solution) ",
                                     color_title="\033[1;36m"))
-        self.db.update_question(qid, proposed_answer=explanation_text,
-                                correctness="EXPLAINED",
-                                status_note="explain mode: no solution generated")
-        self.db.set_state(qid, QuestionState.PASSED)
+        backend = "local" if PLAY_LOCAL else LLMClient.online_backend
+        model = "ollama" if PLAY_LOCAL else ONLINE_BACKEND_SPECS[backend][1]
+        self.db.add_explanation(qid, backend, model, explanation_text)
+        number = len(self.db.get_explanations(qid))
+        self.db.set_state(qid, QuestionState.PARSED)
         ConsoleFormatter.print_state_transition(
-            qid, QuestionState.ANSWERING.name, QuestionState.PASSED.name,
-            "explanation shown (nothing copied to clipboard)")
-        notify_user("Explanation ready in the terminal", "Homeostat Explain")
-        return QuestionState.PASSED, "EXPLAINED", "Explanation only: write the code yourself"
+            qid, QuestionState.ANSWERING.name, QuestionState.PARSED.name,
+            f"explanation saved as E{number} of #{qid} (nothing copied to clipboard)")
+        notify_user(f"Explanation E{number} of #{qid} saved", "Homeostat Explain")
+        return (QuestionState.PARSED, "EXPLAINED",
+                f"Saved as E{number} of #{qid}; {DIRECTIVE_LABEL} can load it as the directive")
 
 
 # =========================================================================
@@ -3309,7 +3700,8 @@ def main() -> None:
             f"OCR binary:      {ocr_binary}",
             f"Capture key:     {CAPTURE_LABEL}  |  Process key:  {PROCESS_LABEL}",
             f"Quit key:        {QUIT_LABEL}  |  Directive key: {DIRECTIVE_LABEL}",
-            f"Mode key:        {BACKEND_LABEL} cycles {' -> '.join(F10_MODES)}  "
+            f"Source / action: {CAPTURE_LABEL} x2 loads a stored problem  |  {PROCESS_LABEL} x2 explains",
+            f"Model key:       {BACKEND_LABEL} cycles {' -> '.join(F10_MODES)}  "
             f"(now:[{LLMClient.online_backend}], next:[{LLMClient.next_online_backend()}])",
         ]
         print(ConsoleFormatter._box(banner,
@@ -3352,8 +3744,7 @@ def main() -> None:
                 f"{LLMClient.hotkey_menu()}."
             )
 
-        ConsoleFormatter.print_session_status(
-            0, f"session={pipeline.session_id[:12]}")
+        pipeline._refresh_status()
 
         action_queue: "queue.Queue[Optional[str]]" = queue.Queue()
         hotkey_state_lock = threading.Lock()
@@ -3381,8 +3772,12 @@ def main() -> None:
                         return
                     if action == "capture":
                         pipeline.handle_capture()
+                    elif action == "load_problem":
+                        pipeline.handle_load_problem()
                     elif action == "process":
                         pipeline.handle_process()
+                    elif action == "explain":
+                        pipeline.handle_explain()
                     elif action == "directive":
                         pipeline.handle_add_directive()
                     elif action == "backend":
@@ -3398,6 +3793,7 @@ def main() -> None:
         action_thread.start()
 
         shutdown_event = threading.Event()
+        tap_resolver = DoubleTapResolver(enqueue_action)
 
         def handle_hotkey_action(action: str, raw_key: str = "") -> None:
             if action == "quit":
@@ -3431,7 +3827,7 @@ def main() -> None:
                     {"raw_key": raw_key, "action": action},
                 )
                 # #endregion
-                enqueue_action("capture")
+                tap_resolver.press("capture", "capture", "load_problem")
             elif action == "process":
                 # #region debug-point C:process-combo
                 _debug_hotkey_report(
@@ -3441,7 +3837,7 @@ def main() -> None:
                     {"raw_key": raw_key, "action": action},
                 )
                 # #endregion
-                enqueue_action("process")
+                tap_resolver.press("process", "process", "explain")
             elif action == "directive":
                 enqueue_action("directive")
             elif action == "backend":

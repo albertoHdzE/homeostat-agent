@@ -21,7 +21,7 @@ The longer-term research direction is complexity science proper: multiple intera
 |---|---|
 | Perception (sensory channel) | Full-screen capture (Pillow) + OCR (Tesseract) in a parallel background worker |
 | Distillation | OCR text is parsed; irrelevant windows and UI chrome are filtered out |
-| Effector (action channel) | Solutions generated via DeepSeek-V4-Pro (API), Claude Opus 5.5 (headless Claude Code) or GPT-6-Luna (headless Codex CLI), cycled live with F10; answers delivered to the macOS clipboard |
+| Effector (action channel) | Solutions generated via Claude Opus 5.5 (headless Claude Code, default), GPT-6-Luna (headless Codex CLI) or DeepSeek-V4-Pro (API), model selected live with F10; answers delivered to the macOS clipboard |
 | Error-controlled feedback | Solutions are executed and tested in a sandboxed temp directory; failures loop back as context (up to 4 attempts, extendable) |
 | Environmental feedback | Rejected answers / grader messages recaptured with F6 re-enter as task context |
 | Ultrastable parameter shift | F9 user directives steer approach, debugging, or emphasis on the next attempt |
@@ -33,12 +33,13 @@ The longer-term research direction is complexity science proper: multiple intera
 
 - Global hotkeys (F6/F7/F8/F9/F10) monitored via a self-healing Quartz event tap — they keep working from any app and any desktop/Space, even after macOS disables the tap
 - Full-screen capture with Pillow; OCR via Tesseract runs in a background worker and is parallelized across CPU cores
-- Question parsing, answering, and solution generation via DeepSeek-V4-Pro, Claude Opus 5.5 or GPT-6-Luna, all at high reasoning effort (screenshots are distilled to OCR text; irrelevant windows/UI chrome are filtered out at parse time)
+- Question parsing, answering, and solution generation via Claude Opus 5.5 (default), GPT-6-Luna or DeepSeek-V4-Pro, all at high reasoning effort (screenshots are distilled to OCR text; irrelevant windows/UI chrome are filtered out at parse time)
 - Generated solutions are executed and tested in a sandboxed temp directory; failed attempts loop with failure feedback (up to 4 attempts) until tests pass
-- Backend cycle (F10): DeepSeek -> Claude -> OpenAI -> Explain -> Database -> DeepSeek, mid-session (terminal mode: `b`). All three get the same solver instruction and high effort; every call logs `llm_call_metrics` (backend, model, effort, latency, ok) to the provenance log for side-by-side comparison. The solve -> execute -> verify loop is backend-independent: only text generation changes. Claude runs `claude -p` on your Claude subscription, isolated (no tools, MCP, hooks or saved sessions). OpenAI runs `codex exec` on your ChatGPT login (ephemeral, user config ignored, read-only sandbox); Codex's built-in tools cannot be removed, so the model is told not to use them and every tool call is logged (`tool_calls`). Both subscription backends count against their plans' usage windows
-- Explain mode (4th F10 position): instead of solving, explains the problem and what went wrong (reads failure feedback in the screenshots: test results, wrong answers, errors) in plain words, with at most 3 likely causes and 3 hints, and no solution code. Nothing is copied to the clipboard; the explanation is stored in the database with correctness `EXPLAINED`. Uses Claude by default (`HOMEOSTAT_EXPLAIN_BACKEND=deepseek|claude|openai`). OCR loses indentation, so structure bugs can only be suspected, not seen
-- Database mode (5th F10 position): F7 lists every stored problem, you pick one and then a mode (deepseek, claude, openai or explain), and it is re-run from its saved screenshots without capturing anything (F6 is off in this mode). If the screenshot files were cleaned, the OCR text stored in the database is used instead. Each replay is a new question row whose status note starts with `[replay of #N via mode]`, so the same problem can be compared across models
-- User directives (F9): free-form guidance notes that are attached to the next processing attempt, steering the solver without editing code
+- Loaded-problem workbench: each key sets one thing, and the status bar shows all of it (`problem:[#4, 5 shot(s)] directive:[E2 of #4]` plus the model). **F6** is the source: tap = capture a screenshot into the loaded problem, double-tap = load a stored problem (or `n` = new empty problem). **F7** is the action: tap = process (solve), double-tap = explain. **F9** is the context. **F10** is the model. Results stay attached to the loaded problem: solve attempts update it, explanations are added to its list, and extra captures are appended to its screenshots. The problem stays loaded after F7, so a new problem starts with F6 double-tap -> `n` (or the first capture after launch)
+- Model selection (F10): starts on Claude; cycles Claude -> OpenAI -> DeepSeek -> Claude, mid-session (terminal mode: `b`). All three get the same solver instruction and high effort; every call logs `llm_call_metrics` (backend, model, effort, latency, ok) to the provenance log for side-by-side comparison. The solve -> execute -> verify loop is backend-independent: only text generation changes. Claude runs `claude -p` on your Claude subscription, isolated (no tools, MCP, hooks or saved sessions). OpenAI runs `codex exec` on your ChatGPT login (ephemeral, user config ignored, read-only sandbox); Codex's built-in tools cannot be removed, so the model is told not to use them and every tool call is logged (`tool_calls`). Both subscription backends count against their plans' usage windows
+- Explain (F7 double-tap): instead of solving, explains the loaded problem and what went wrong (reads failure feedback in the screenshots: test results, wrong answers, errors) in plain words, with at most 3 likely causes and 3 hints, and no solution code. Uses the model selected with F10. Nothing is copied to the clipboard and the problem's solve result is not changed; each explanation is saved as E1, E2, ... of that problem (table `explanations`). OCR loses indentation, so structure bugs can only be suspected, not seen
+- Directives (F9): pick one of the loaded problem's saved explanations (E1, E2, ...), type a free-form note (`t`), or clear (`c`). The loaded directive is attached to every F7 (process or explain) until changed, cleared, or another problem is loaded; it steers the solver without overriding the problem statement
+- Learning header: every code solution (and every math/logic text answer) opens with a bilingual comment, **[EN] APPROACH** and **[ES] ENFOQUE**. It is written in plain everyday words for a total beginner: the idea and why it works, how the problem was split into small steps (in solving order), and a **Watch out / Cuidado** list. That list flags errors, contradictions, traps or garbled (OCR-damaged) parts found in the question and says which reading the solution assumed. These warnings never block the answer. Only this explanation is in two languages; the code, identifiers and inline comments stay in English. The header is added before verification, so the code that passes the tests is exactly the code that lands on the clipboard. If an older solution is fed back to the model, its header is replaced, not duplicated
 - Answers are copied straight to the macOS clipboard for exact pasting (no transcription typos)
 - Every question, answer, code version, and event is stored in a SQLite database plus an append-only provenance log
 
@@ -47,7 +48,7 @@ The longer-term research direction is complexity science proper: multiple intera
 - macOS (the global hotkey monitor and clipboard integration are macOS-only)
 - Python 3.13+ (3.13 requires pynput >= 1.8.1, already pinned)
 - [Tesseract](https://formulae.brew.sh/formula/tesseract) OCR binary: `brew install tesseract`
-- A DeepSeek API key
+- A DeepSeek API key (only if you use the DeepSeek backend)
 - Optional, for the Claude backend: Claude Code installed and logged in (`claude` on PATH)
 - Optional, for the OpenAI backend: Codex CLI installed and logged in with ChatGPT (`codex` on PATH)
 
@@ -66,7 +67,7 @@ The longer-term research direction is complexity science proper: multiple intera
    pip install -r requirements.txt
    ```
 
-3. Provide your DeepSeek API key in a `.env` file (see `.env.example`):
+3. (Optional, only for the DeepSeek backend) Provide your DeepSeek API key in a `.env` file (see `.env.example`):
    ```
    cp .env.example .env
    # edit .env and set DEEPSEEK_API_KEY=...
@@ -89,10 +90,12 @@ The longer-term research direction is complexity science proper: multiple intera
    - **Screen Recording** (same panel) — required for screenshots to contain window content
 
 3. When you encounter a problem:
-   - Press `F6` to capture a screenshot from anywhere on your Mac
-   - Press `F7` to process the current screenshot batch (waits for background OCR, then parses, solves, and self-tests)
-   - Press `F9` to add a directive: the terminal prompts for a free-form note (e.g. "prefer an O(n log n) approach" or "the expected output needs exactly two decimal places"). Pending directives are injected into the next `F7` processing attempt as guidance for the solver, then marked consumed. Directives steer approach, debugging, or emphasis; they do not override the problem statement.
-   - Press `F8` to quit the listener
+   - `F6` captures a screenshot into the loaded problem; `F6` twice quickly opens the stored-problem list (load one, or `n` for a new empty problem)
+   - `F7` processes the loaded problem (waits for background OCR, then parses, solves, and self-tests); `F7` twice quickly explains it instead and saves the explanation to that problem
+   - `F8` quits the listener
+   - `F9` loads a directive for the loaded problem: one of its saved explanations, or a typed note (e.g. "prefer an O(n log n) approach"). It stays loaded until changed or cleared
+   - `F10` selects the model; the status bar shows `now:[...]` and `next:[...]`
+   - Terminal control mode keys: `c` capture, `l` load, `p` process, `e` explain, `i` directive, `b` model, `q` quit
 
    Function keys are used so the hotkeys never collide with text you type into the target interface. If your keyboard maps the F-keys to media functions, either press them together with `fn` or enable "Use F1, F2, etc. keys as standard function keys" in System Settings → Keyboard.
 
