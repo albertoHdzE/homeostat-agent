@@ -216,7 +216,8 @@ def exam_message(job_label: str, qid: int, row: dict,
     ptype = row.get("problem_type") or "task"
     # Short: the watch has few lines, and the sender ("Assistant") is shown.
     mark = {"verified": "✓", "NOT verified": "✗"}.get(verdict, "·")
-    header = f"{mark} {verdict} · {ptype}"
+    short = {"multiple-choice": "MC", "programming": "code"}.get(ptype, ptype)
+    header = f"{mark} {short} · {verdict}"
     mc = _mc_answer(answer) if ptype == "multiple-choice" else None
     if mc is not None:
         picked, reasoning = mc
