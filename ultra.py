@@ -221,7 +221,8 @@ def exam_message(job_label: str, qid: int, row: dict,
     if mc is not None:
         picked, reasoning = mc
         labels = _mc_option_labels(row.get("full_question") or "")
-        options = [labels.get(int(p), f"option {p}") if p.isdigit() else p for p in picked]
+        options = [labels.get(int(p), chr(64 + int(p)) if 0 < int(p) <= 26 else f"option {p}")
+                   if p.isdigit() else p for p in picked]
         first = (f"Answer: {', '.join(options)}" if options
                  else "No answer given - see phone")
         lines = [first, reasoning]
@@ -266,6 +267,14 @@ def clipboard_text(kind: str, result: dict, digest: str, blocks: List[str]) -> s
 def _mc_option_labels(question: str) -> Dict[int, str]:
     """1-based option number -> its visible label, e.g. 3 -> 'C) O(n)'."""
     import re
+    # "A) text", "A. text", "(A) text", or a bare "(A)" whose content (e.g. a
+    # stacked fraction) is on the following lines. Lettered options win over
+    # numbered ones, so a question number ("7. If f(x)...") is not option 1.
+    letters = [m for m in re.finditer(
+        r"(?m)^\s*\(?([A-Ha-h])[\).:](?:\s+(.*))?$", question)]
+    if len(letters) >= 2:
+        return {n: " ".join(f"{m.group(1).upper()}) {m.group(2) or ''}".split())[:60]
+                for n, m in enumerate(letters, start=1)}
     opts = [m.group(0).strip() for m in
             re.finditer(r"(?m)^\s*(?:[A-Ha-h]|[1-9])[\).:]\s+.+$", question)]
     return {n: " ".join(o.split())[:60] for n, o in enumerate(opts, start=1)}

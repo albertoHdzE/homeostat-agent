@@ -24,3 +24,9 @@ def test_load_job_without_manifest_uses_natural_order(tmp_path):
     paths, contexts, directive = ultra.load_job(tmp_path)
     assert [p.name for p in paths] == ["shot-1.png", "shot-2.png", "shot-10.png"]
     assert directive is None
+
+
+def test_mc_labels_with_parenthesised_letters_and_stacked_fractions():
+    q = "7. If f(x) = ... then f'(2) =\n(A)\n1\n1+ln 2\n(B)\n12\n1+ln 2\n(C)\n1\n1+ln 8\n(D)\n12\n1+ln 8"
+    labels = ultra._mc_option_labels(q)
+    assert labels[4].startswith("D)") and labels[1].startswith("A)")
