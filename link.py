@@ -142,7 +142,9 @@ class UltraService:
                 result = self.processor(job_dir) or {}
                 _write_status(job_dir, status="done", seconds=round(time.monotonic() - t0, 1),
                               kind=result.get("kind"), digest=result.get("digest"),
-                              clipboard=result.get("clipboard"), sent=result.get("sent", 0))
+                              clipboard=result.get("clipboard"), sent=result.get("sent", 0),
+                              title=result.get("title"), answer_text=result.get("answer_text"),
+                              telegram_error=result.get("telegram_error"))
                 log.info("job %s done in %.1fs", job_id, time.monotonic() - t0)
             except Exception as e:
                 log.exception("job %s failed", job_id)

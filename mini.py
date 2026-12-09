@@ -5,6 +5,7 @@ Runs in the background with no window, no sounds and no notifications.
       window title and page URL that were in front
   F7  send the batch to the Ultra; the answer arrives on Telegram (watch) and
       in this Mac's clipboard. The next F6 starts a new batch.
+  F3  show the last answer in a small bubble on this Mac; F3 again hides it.
   F9  attach a typed directive to the current batch (small native text box)
 
 If the Ultra cannot be reached, the batch is processed here instead, so an
@@ -132,6 +133,7 @@ class MiniAgent:
         self.lock = threading.Lock()
         self.actions: "queue.Queue[str]" = queue.Queue()
         self.senders: list = []
+        self.bubble: Optional[subprocess.Popen] = None
 
     # -- batch on disk -------------------------------------------------------
     def _manifest(self, batch: Path) -> dict:
@@ -196,6 +198,7 @@ class MiniAgent:
                 if st.get("status") == "done":
                     if st.get("clipboard"):
                         self.clipboard(st["clipboard"])
+                    self._remember(st)
                     log.info("job %s done (%s)", job_id, st.get("kind"))
                 else:
                     log.warning("job %s ended with %s", job_id, st)
@@ -207,10 +210,44 @@ class MiniAgent:
             result = self.local_processor(batch)
             if result.get("clipboard"):
                 self.clipboard(result["clipboard"])
+            self._remember(result)
             self._archive(batch)
         except Exception as e:
             log.exception("delivery of %s failed; kept for retry", batch.name)
             self.alert(f"Batch kept on the Mini for retry: {type(e).__name__}: {str(e)[:150]}")
+
+    # -- the last answer, for the F3 bubble ---------------------------------
+    @property
+    def last_answer_path(self) -> Path:
+        return self.outbox.parent / "last_answer.json"
+
+    def _remember(self, result: dict) -> None:
+        text = result.get("answer_text") or result.get("digest") or ""
+        if not text:
+            return
+        answer = {"title": result.get("title") or "", "kind": result.get("kind") or "",
+                  "at": datetime.now().strftime("%H:%M"), "text": text,
+                  "telegram_error": result.get("telegram_error")}
+        tmp = self.last_answer_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(answer, ensure_ascii=False))
+        tmp.replace(self.last_answer_path)
+        if result.get("telegram_error"):
+            log.warning("Telegram failed (%s): the answer is on the clipboard and in fn+F3",
+                        result["telegram_error"])
+
+    def on_show(self) -> None:
+        """fn+F3: show the last answer in a bubble; again: hide it."""
+        if self.bubble is not None and self.bubble.poll() is None:
+            self.bubble.terminate()
+            self.bubble = None
+            return
+        if not self.last_answer_path.exists():
+            log.info("fn+F3: no answer yet")
+            return
+        import sys
+        self.bubble = subprocess.Popen(
+            [sys.executable, str(Path(__file__).with_name("bubble.py")), str(self.last_answer_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _archive(self, batch: Path) -> None:
         """Move a delivered batch to data/sent/ so its screenshots (and the
@@ -247,6 +284,8 @@ class MiniAgent:
                     self.on_send()
                 elif action == "directive":
                     self.on_directive()
+                elif action == "show":
+                    self.on_show()
             except Exception:
                 log.exception("action %s failed", action)
 

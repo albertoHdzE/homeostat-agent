@@ -30,3 +30,10 @@ def test_mc_labels_with_parenthesised_letters_and_stacked_fractions():
     q = "7. If f(x) = ... then f'(2) =\n(A)\n1\n1+ln 2\n(B)\n12\n1+ln 2\n(C)\n1\n1+ln 8\n(D)\n12\n1+ln 8"
     labels = ultra._mc_option_labels(q)
     assert labels[4].startswith("D)") and labels[1].startswith("A)")
+
+
+def test_answer_text_for_the_bubble_keeps_code_and_drops_html():
+    t = ultra.answer_text("1A 2B", ["<b>Title</b>", "Use <i>this</i>:<pre>x = 1\ny = 2</pre>"],
+                          [("solution_1.py", "print(3)")])
+    assert t.startswith("1A 2B") and "<b>" not in t and "<i>" not in t
+    assert "```\nx = 1\ny = 2\n```" in t and "solution_1.py\n```\nprint(3)\n```" in t

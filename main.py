@@ -65,8 +65,9 @@ TEMP_DIR.mkdir(exist_ok=True)
 
 # Global hotkeys are function keys so they never collide with typing answers
 # in the exam interface (plain letters were suppressed system-wide before).
-# macOS virtual keycodes: F6=97, F7=98, F8=100, F9=101, F10=109.
+# macOS virtual keycodes: F3=99, F6=97, F7=98, F8=100, F9=101, F10=109.
 HOTKEY_ACTION_KEYCODES = {
+    99: "show",        # F3 (with fn): the last answer, in a bubble (Mini role)
     97: "capture",
     98: "process",
     100: "quit",

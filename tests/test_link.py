@@ -157,3 +157,13 @@ def test_processing_error_is_reported(ultra, tmp_path):
     agent.on_capture()
     agent.on_send().join(timeout=20)
     assert alerts and "model unavailable" in alerts[0]
+
+
+def test_mini_remembers_the_last_answer_for_the_bubble(tmp_path):
+    import json, mini
+    agent = mini.MiniAgent(tmp_path / "outbox", client=link.UltraClient(urls=[], secret="x" * 16),
+                           clipboard=lambda t: None, alert=lambda t: None)
+    agent._remember({"title": "Quiz", "kind": "research", "answer_text": "1C 2A\n\nfull answer",
+                     "telegram_error": "Telegram sendMessage failed: ConnectionResetError"})
+    saved = json.loads(agent.last_answer_path.read_text())
+    assert saved["text"].startswith("1C 2A") and saved["title"] == "Quiz" and saved["telegram_error"]

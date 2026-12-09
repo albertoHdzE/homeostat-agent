@@ -293,6 +293,23 @@ def _mc_answer(answer: str):
     return options, str(obj.get("reasoning") or "").strip()
 
 
+def answer_text(digest: str, blocks: List[str], attachments: List[tuple] = ()) -> str:
+    """The whole answer as plain text for the Mac's answer bubble: digest,
+    then every block (code kept as ``` fences), then attached files."""
+    import html as _html
+    import re
+    parts = [digest.strip()]
+    for b in blocks:
+        b = re.sub(r"(?s)<pre[^>]*>(?:<code[^>]*>)?(.*?)(?:</code>)?</pre>",
+                   lambda m: "\n```\n" + m.group(1).strip("\n") + "\n```\n", b)
+        b = re.sub(r"(?i)<br\s*/?>", "\n", b)
+        b = re.sub(r"</?[a-zA-Z][^>]*>", "", b)
+        parts.append(_html.unescape(b).strip())
+    for filename, content in attachments:
+        parts.append(f"{filename}\n```\n{str(content).rstrip()}\n```")
+    return "\n\n".join(p for p in parts if p)
+
+
 # ---------------------------------------------------------------------------
 def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = None,
                 log=print) -> dict:
@@ -340,6 +357,8 @@ def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = No
 
     messages = delivery.compose(digest, blocks)
     result["messages"] = messages
+    result["title"] = analysis.title
+    result["answer_text"] = answer_text(digest, blocks, attachments)
     (job_dir / "result.json").write_text(json.dumps(result, indent=1, default=str))
 
     log("\n[ULTRA] watch digest (" + str(len(digest.encode())) + " bytes):\n" + digest)
@@ -351,7 +370,13 @@ def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = No
         if not tg.configured:
             log("[ULTRA] Telegram not configured (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID): not sent")
         else:
-            n = tg.deliver(digest, blocks, attachments)
-            log(f"[ULTRA] sent to Telegram ({n} message(s))")
-            result["sent"] = n
+            try:
+                n = tg.deliver(digest, blocks, attachments)
+                log(f"[ULTRA] sent to Telegram ({n} message(s))")
+                result["sent"] = n
+            except Exception as e:
+                # The answer exists: it still goes back to the Mini (clipboard,
+                # F3 bubble) even if Telegram is unreachable.
+                result["telegram_error"] = str(e)[:200]
+                log(f"[ULTRA] Telegram delivery failed: {e}")
     return result
