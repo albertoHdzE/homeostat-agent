@@ -73,6 +73,27 @@ HOTKEY_ACTION_KEYCODES = {
     101: "directive",
     109: "backend",
 }
+# On Apple keyboards a plain F7 (without fn) is the "previous track" media
+# key: macOS sends it as a system-defined event, not a key press. These
+# NX_KEYTYPE codes (REWIND, PREVIOUS) are taken as F7 as well, so F7 works
+# with or without fn. Other media keys (play, volume, ...) are left alone.
+NX_SYSDEFINED = 14            # NSEventTypeSystemDefined / kCGEventSystemDefined
+NX_SUBTYPE_AUX_CONTROL = 8
+MEDIA_KEY_ACTIONS = {20: "process", 18: "process"}
+
+
+def media_key_action(subtype: int, data1: int) -> Optional[str]:
+    """Action for a system-defined media-key event, on key down only."""
+    if subtype != NX_SUBTYPE_AUX_CONTROL:
+        return None
+    key = (data1 & 0xFFFF0000) >> 16
+    state = (data1 & 0xFF00) >> 8          # 0x0A down, 0x0B up
+    action = MEDIA_KEY_ACTIONS.get(key)
+    if action is None:
+        return None
+    return action if state == 0x0A else "swallow"
+
+
 CAPTURE_LABEL = "F6"
 PROCESS_LABEL = "F7"
 QUIT_LABEL = "F8"
@@ -331,6 +352,16 @@ class MacOSHotkeyMonitor:
                 if tap is not None:
                     Quartz.CGEventTapEnable(tap, True)
                 return None
+            if event_type == NX_SYSDEFINED:
+                action = self._media_action(event)
+                if action is None:
+                    return event
+                if action != "swallow":       # key up: suppress, do not fire
+                    try:
+                        self._on_hotkey(action)
+                    except Exception:
+                        pass
+                return None   # F7's media function (rewind) must not also run
             if event_type != Quartz.kCGEventKeyDown:
                 return event
             action = self._event_action(Quartz, event)
@@ -349,10 +380,22 @@ class MacOSHotkeyMonitor:
             Quartz.kCGSessionEventTap,
             Quartz.kCGHeadInsertEventTap,
             Quartz.kCGEventTapOptionDefault,
-            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
+            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+            | Quartz.CGEventMaskBit(NX_SYSDEFINED),
             tap_callback,
             None,
         )
+
+    @staticmethod
+    def _media_action(event: Any) -> Optional[str]:
+        try:
+            from AppKit import NSEvent  # type: ignore
+            ns = NSEvent.eventWithCGEvent_(event)
+            if ns is None:
+                return None
+            return media_key_action(int(ns.subtype()), int(ns.data1()))
+        except Exception:
+            return None
 
     @staticmethod
     def _event_action(Quartz: Any, event: Any) -> Optional[str]:

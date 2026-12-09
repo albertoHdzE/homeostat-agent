@@ -186,7 +186,7 @@ class MiniAgent:
             if self.client.find():
                 job_id = self.client.submit(batch)
                 log.info("batch %s -> Ultra job %s", batch.name, job_id)
-                link.remove_job(batch)          # the Ultra has it now
+                self._archive(batch)            # the Ultra has it now
                 st = self.client.wait(job_id)
                 if st.get("status") == "done":
                     if st.get("clipboard"):
@@ -201,10 +201,22 @@ class MiniAgent:
             result = self.local_processor(batch)
             if result.get("clipboard"):
                 self.clipboard(result["clipboard"])
-            link.remove_job(batch)
+            self._archive(batch)
         except Exception as e:
             log.exception("delivery of %s failed; kept for retry", batch.name)
             self.alert(f"Batch kept on the Mini for retry: {type(e).__name__}: {str(e)[:150]}")
+
+    def _archive(self, batch: Path) -> None:
+        """Move a delivered batch to data/sent/ so its screenshots (and the
+        local result.json) can be checked later."""
+        sent = self.outbox.parent / "sent"
+        sent.mkdir(exist_ok=True)
+        try:
+            (batch / "sealed").unlink(missing_ok=True)
+            batch.rename(sent / batch.name)
+            log.info("batch kept in %s", sent / batch.name)
+        except OSError:
+            link.remove_job(batch)
 
     def resend_pending(self) -> None:
         for batch in sorted(p for p in self.outbox.iterdir() if p.is_dir()):

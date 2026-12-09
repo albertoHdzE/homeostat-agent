@@ -49,7 +49,8 @@ Your job:
    - "exam": the material is essentially ONE self-contained task to solve
      (a multiple-choice question, a coding exercise, a math/logic problem,
      a test with submission feedback). Its answer must be produced and checked
-     by a dedicated solver.
+     by a dedicated solver. A quiz, exam or reading test with SEVERAL
+     questions is NOT "exam": it is "research", with one Q/A per question.
    - "research": anything else (reading papers, comparing sources, browsing
      documentation, reviewing websites, mixed material).
 2. Group the documents into TOPICS. Several documents can share a topic; one
@@ -73,10 +74,9 @@ Your job:
    (e.g. "Q1: B - dropout reduces variance", "Paper A beats B only <1B params").
    The first line must already be an answer: no title or greeting.
    For a quiz with several items, give the answers compactly, in order, as
-   "1C 2A 3A ..." (wrap over lines as needed). If the screenshots show options
-   already selected that differ from your answers, add a line
-   "Change: Q8→A Q11→B". If some answers are uncertain, add a line
-   "Unsure: Q1 Q12".
+   "1C 2A 3A ..." (wrap over lines as needed). If some answers are
+   uncertain, add a line "Unsure: Q1 Q12". Do not comment on which options
+   look selected: OCR reads empty and filled radio buttons alike ("O", "•").
 {directive_block}
 Reply with one JSON object matching this JSON Schema:
 {schema}
@@ -298,6 +298,12 @@ def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = No
 
     analysis = analyze(perceived, directive)
     kind = force_kind or analysis.kind
+    n_questions = sum(len(t.qa) for t in analysis.topics)
+    if kind == "exam" and not force_kind and n_questions > 1:
+        # The exam solver handles one task; a multi-question quiz is answered
+        # question by question in the analysis itself.
+        log(f"[ULTRA] {n_questions} questions: answering as a quiz, not a single task")
+        kind = "research"
     log(f"[ULTRA] kind={kind} title={analysis.title!r} topics={len(analysis.topics)}")
 
     label = "HOMEOSTAT"
