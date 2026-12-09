@@ -222,6 +222,7 @@ class UltraClient:
         self.urls = urls if urls is not None else ultra_urls()
         self.secret = secret if secret is not None else pair_secret()
         self.base: Optional[str] = None
+        self.last_error = ""
 
     def _call(self, base: str, method: str, path: str, body: Optional[bytes] = None,
               timeout: float = 10.0) -> dict:
@@ -233,13 +234,16 @@ class UltraClient:
 
     def find(self, timeout: float = 2.0) -> Optional[str]:
         """First configured address that answers, or None."""
+        self.last_error = "no Ultra address configured (HOMEOSTAT_ULTRA_URLS)" if not self.urls else ""
         for base in self.urls:
             try:
                 if self._call(base, "GET", "/health", timeout=timeout).get("ok"):
                     self.base = base
+                    self.last_error = ""
                     return base
-            except Exception:
-                continue
+                self.last_error = f"{base}: unexpected /health answer"
+            except Exception as e:
+                self.last_error = f"{base}: {type(e).__name__}: {str(e)[:120]}"
         self.base = None
         return None
 

@@ -277,6 +277,9 @@ def lines_to_text(lines: List[OcrLine], keep_indent: bool = True,
     return "\n".join(out)
 
 
+_ITEM_LABEL = re.compile(r"^(\d{1,3}|[ivxlIVXL]{1,5}|[a-zA-Z])\s?[.):]?$")
+
+
 def layout_text(lines: List[OcrLine], left: Optional[float] = None) -> str:
     """Like lines_to_text, but a side panel (lines lying entirely left of the
     main column) is moved out of the reading flow into one trailing line, so
@@ -286,6 +289,12 @@ def layout_text(lines: List[OcrLine], left: Optional[float] = None) -> str:
     bins = Counter(round(l.x0, 2) for l in lines)
     main_left = max(bins.items(), key=lambda kv: (kv[1], -kv[0]))[0] - 0.005
     side = [l for l in lines if l.x1 < main_left - 0.005]
+    # Item numbers ("5.", "12", "iv)") level with a line of the main column
+    # label that line: they stay in the reading flow.
+    labels = [l for l in side if _ITEM_LABEL.match(l.text.strip()) and any(
+        abs(m.yc - l.yc) < 0.6 * max(m.y1 - m.y0, l.y1 - l.y0)
+        for m in lines if m not in side)]
+    side = [l for l in side if l not in labels]
     main = [l for l in lines if l not in side]
     if len(side) < 2 or len(main) < 2:
         return lines_to_text(lines, left=left)
@@ -369,6 +378,7 @@ def relate(a: Shot, b: Shot) -> Relation:
 # ---------------------------------------------------------------------------
 MIN_COLUMN_LINES = 4
 MIN_COLUMN_WIDTH = 0.2
+EDGE_STRIP = 0.18          # sidebars live within this share of either screen edge
 
 
 def split_columns(lines: List[OcrLine], idx: List[int]) -> List[List[int]]:
@@ -377,13 +387,13 @@ def split_columns(lines: List[OcrLine], idx: List[int]) -> List[List[int]]:
     not columns; they are handled as UI or side panels."""
     if len(idx) < 2 * MIN_COLUMN_LINES:
         return [idx]
-    # Decide the gutter from body text (25+ characters): short labels, tab
-    # titles and icons are scattered and would hide it. All lines are then
-    # assigned to a side by their centre.
+    # Columns are measured on all lines (an answer column may hold only short
+    # words), but the gutter is judged by the body text (25+ characters) that
+    # crosses it: short labels, tab titles and icons are scattered and would
+    # hide it.
     all_idx = idx
     body = [i for i in idx if len(lines[i].text) >= 25]
-    if len(body) >= 2 * MIN_COLUMN_LINES:
-        idx = body
+    judge = body if len(body) >= 2 * MIN_COLUMN_LINES else idx
     best = None
     for step in range(30, 171):                      # x = 0.15 .. 0.85
         x = step * 0.005
@@ -400,11 +410,11 @@ def split_columns(lines: List[OcrLine], idx: List[int]) -> List[List[int]]:
         rt, rb = min(lines[i].y0 for i in right), max(lines[i].y1 for i in right)
         if min(lb, rb) - max(lt, rt) < 0.5 * min(lb - lt, rb - rt):
             continue
-        cross = len(idx) - len(left) - len(right)
+        cross = sum(1 for i in judge if lines[i].x0 < x < lines[i].x1)
         score = (cross, -min(len(left), len(right)))
         if best is None or score < best[0]:
             best = (score, x)
-    if best is None or best[0][0] > 0.1 * len(idx):
+    if best is None or best[0][0] > 0.1 * len(judge):
         return [all_idx]
     x = best[1]
     left = [i for i in all_idx if (lines[i].x0 + lines[i].x1) / 2 < x]
@@ -427,11 +437,12 @@ def _chrome_pairs(b: Shot, rel: Relation) -> List[Tuple[int, int]]:
     in_band = [(i, j) for i, j in rel.static_pairs
                if b.lines[j].x1 > x0 and b.lines[j].x0 < x1]
     beside = [(i, j) for i, j in rel.static_pairs if (i, j) not in in_band]
-    if beside:
-        width = max(b.lines[j].x1 for _, j in beside) - min(b.lines[j].x0 for _, j in beside)
-        if width < MIN_COLUMN_WIDTH or len(beside) < MIN_COLUMN_LINES:
-            return in_band + beside
-    return in_band
+    # Beside it, only a strip at the screen edge is a sidebar. A column in
+    # between that did not scroll is content, however narrow (answer options
+    # can be single words).
+    edge = [(i, j) for i, j in beside
+            if b.lines[j].x1 <= EDGE_STRIP or b.lines[j].x0 >= 1 - EDGE_STRIP]
+    return in_band + edge
 
 
 def _sub_shot(shot: Shot, idx: List[int]) -> Tuple[Shot, List[int]]:
@@ -570,7 +581,7 @@ def _uncovered(doc: dict, lanes: List[List[_Entry]], shots: List[Shot]) -> str:
     for shot in shots:
         if shot.index not in doc["shots"]:
             continue
-        content = [l for l in shot.content() if len(l.text) >= 20 and _distinct(l.key)]
+        content = [l for l in shot.content() if len(l.key) >= 3]
         canon = _canonical(placed, [l.key for l in content])
         missing = [l for l, k in zip(content, canon) if k not in placed_set]
         if missing:

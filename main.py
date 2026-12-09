@@ -3739,7 +3739,8 @@ def run_role(role: str) -> None:
     MacOSHotkeyMonitor(agent.handle).start()
     reachable = agent.client.find()
     log.info("Mini ready: F6 capture, F7 send, F9 directive. Ultra: %s",
-             reachable or "not reachable now (batches will be processed here)")
+             reachable or f"not reachable now, batches will be processed here "
+                           f"({agent.client.last_error})")
     agent.run_actions()
 
 

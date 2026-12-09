@@ -197,7 +197,8 @@ class MiniAgent:
                     if st.get("status") == "error":
                         self.alert(f"Ultra could not process the batch: {st.get('error', '')[:200]}")
                 return
-            log.info("Ultra not reachable: processing %s here", batch.name)
+            log.info("Ultra not reachable (%s): processing %s here",
+                     self.client.last_error, batch.name)
             result = self.local_processor(batch)
             if result.get("clipboard"):
                 self.clipboard(result["clipboard"])

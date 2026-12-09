@@ -153,3 +153,32 @@ def test_relation_without_ocr_engine():
     assert rel.kind == "scroll"
     assert abs(rel.offset + 0.30) < 1e-6
     assert rel.static_pairs == [(0, 0)]
+
+
+def test_item_numbers_stay_with_their_options():
+    L = perception.OcrLine
+    lines = [L("5.", 0.375, 0.40, 0.385, 0.42), L("A. O Formen", 0.40, 0.40, 0.47, 0.42),
+             L("B. O Strecken", 0.40, 0.43, 0.48, 0.45), L("C. O Kurven", 0.40, 0.46, 0.47, 0.48),
+             L("6.", 0.375, 0.50, 0.385, 0.52), L("A. O vorkommen", 0.40, 0.50, 0.49, 0.52),
+             L("B. O wozu", 0.40, 0.53, 0.46, 0.55)]
+    text = perception.layout_text(lines)
+    assert "side panel" not in text
+    assert [l.split()[0] for l in text.splitlines() if l.strip()[0].isdigit()] == ["5.", "6."]
+
+
+def test_static_narrow_column_beside_scrolling_text_is_content():
+    """Single-word answer options that stay put while the text beside them
+    scrolls must not be taken for a sidebar."""
+    L = perception.OcrLine
+    text_a = [L(f"Line {i} of the article with plenty of words", 0.02, 0.30 + i * 0.04, 0.34, 0.32 + i * 0.04)
+              for i in range(12)]
+    text_b = [L(f"Line {i} of the article with plenty of words", 0.02, 0.30 + (i - 3) * 0.04, 0.34, 0.32 + (i - 3) * 0.04)
+              for i in range(3, 15)]
+    opts = [L(f"{c}. O wort{k}", 0.40, 0.30 + k * 0.04, 0.46, 0.32 + k * 0.04)
+            for k, c in enumerate("ABCDABCD")]
+    a = perception.Shot(1, Path("a.png"), {}, text_a + opts)
+    b = perception.Shot(2, Path("b.png"), {}, text_b + opts)
+    rel = perception.relate(a, b)
+    assert rel.kind == "scroll"
+    chrome = {b.lines[j].text for _, j in perception._chrome_pairs(b, rel)}
+    assert not any(t.endswith(tuple(f"wort{k}" for k in range(8))) for t in chrome)
