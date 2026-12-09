@@ -191,14 +191,19 @@ class Telegram:
         """Send the digest+blocks message(s), then any (filename, text)
         attachments. Returns the number of messages sent.
 
-        Only the first message (the one with the watch digest on top) makes a
-        notification; continuations and attachments arrive silently, so the
-        watch keeps showing the answer, not "solution.py" or a tail of text."""
+        The watch shows the newest notification, silent or not. So when the
+        answer needs several messages or carries a file, those go first
+        (silently) and the digest alone goes last: it is always what the
+        watch shows, and it sits at the bottom of the chat."""
         messages = compose(digest, blocks)
-        for n, m in enumerate(messages):
-            self.send_html(m, silent=n > 0)
+        extras = len(messages) > 1 or bool(attachments)
+        for m in messages:
+            self.send_html(m, silent=extras)
         for filename, content in attachments:
             self.send_document(filename, content, silent=True)
+        if extras and digest.strip():
+            self.send_html(esc(digest))
+            return len(messages) + len(attachments) + 1
         return len(messages) + len(attachments)
 
 
