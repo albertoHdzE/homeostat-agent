@@ -79,11 +79,16 @@ def front_context() -> Dict[str, str]:
 
 
 def screenshot(path: Path) -> None:
-    """Silent capture of the main display (-x: no shutter sound)."""
-    subprocess.run(["screencapture", "-x", "-m", "-t", "png", str(path)],
-                   check=True, timeout=15)
-    if not path.exists() or path.stat().st_size == 0:
-        raise RuntimeError("screencapture produced no image (Screen Recording permission?)")
+    """Silent capture of the main display (-x: no shutter sound). The first
+    capture after the agent starts can fail while macOS checks the Screen
+    Recording permission: try again before giving up, so no F6 is lost."""
+    for attempt in range(3):
+        r = subprocess.run(["screencapture", "-x", "-m", "-t", "png", str(path)],
+                           capture_output=True, timeout=15)
+        if r.returncode == 0 and path.exists() and path.stat().st_size > 0:
+            return
+        time.sleep(0.7)
+    raise RuntimeError("screencapture produced no image (Screen Recording permission?)")
 
 
 def ask_directive() -> Optional[str]:
