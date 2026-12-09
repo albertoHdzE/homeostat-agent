@@ -15,6 +15,7 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
 import uuid
 from typing import Iterable, List, Optional, Sequence
 
@@ -127,17 +128,32 @@ class Telegram:
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{self.token}/{method}",
             data=data, headers={"Content-Type": content_type})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
-        except urllib.error.HTTPError as e:
+        for attempt in range(4):
             try:
-                detail = json.load(e).get("description", "")
-            except Exception:
-                detail = ""
-            raise RuntimeError(f"Telegram {method} failed: HTTP {e.code} {detail}") from None
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Telegram {method} failed: {type(e.reason).__name__}") from None
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code == 429 or e.code >= 500:      # rate limit / server trouble
+                    if attempt < 3:
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                return self._http_error(method, e)
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+                # Dropped or reset connection: transient, try again.
+                if attempt < 3:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                reason = getattr(e, "reason", e)
+                raise RuntimeError(f"Telegram {method} failed: {type(reason).__name__}") from None
+        raise RuntimeError(f"Telegram {method} failed")
+
+    @staticmethod
+    def _http_error(method: str, e) -> dict:
+        try:
+            detail = json.load(e).get("description", "")
+        except Exception:
+            detail = ""
+        raise RuntimeError(f"Telegram {method} failed: HTTP {e.code} {detail}") from None
 
     def send_html(self, text: str, silent: bool = False) -> None:
         data = urllib.parse.urlencode({

@@ -52,3 +52,18 @@ def test_only_the_first_message_notifies():
     flags = [b'"disable_notification", "true"' in d or b"disable_notification=true" in d
              or b'name="disable_notification"\r\n\r\ntrue' in d for _, d in sent]
     assert len(sent) >= 3 and flags[0] is False and all(flags[1:])
+
+
+def test_post_retries_a_reset_connection(monkeypatch):
+    import io, urllib.request, delivery
+    calls = []
+    def fake_urlopen(req, timeout=30):
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionResetError(54, "Connection reset by peer")
+        return io.BytesIO(b'{"ok": true}')
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(delivery.time, "sleep", lambda s: None)
+    tg = delivery.Telegram.__new__(delivery.Telegram)
+    tg.token, tg.chat_id = "t", "1"
+    assert tg._post("sendMessage", b"", "x") == {"ok": True} and len(calls) == 3
