@@ -12,4 +12,5 @@ pytest==8.3.3
 pyobjc-core==12.2.1
 pyobjc-framework-Cocoa==12.2.1
 pyobjc-framework-Quartz==12.2.1
+pyobjc-framework-Vision==12.2.1
 pyobjc-framework-ApplicationServices==12.2.1

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# install-agent — run Homeostat in the background at login, as a LaunchAgent.
+#
+#   ./install-agent mini        capturing Mac: silent F6 / F7 / F9
+#   ./install-agent ultra       processing Mac: network service for the Mini
+#   ./install-agent mini --uninstall
+#   ./install-agent ultra --dry-run     print the LaunchAgent, change nothing
+#
+# The agent starts at login, restarts itself if it stops (KeepAlive), and logs
+# to data/logs/<role>.log. Before installing:
+#   both Macs:  HOMEOSTAT_PAIR_SECRET in .env (create it on one Mac with
+#               `venv/bin/python main.py --new-pair-secret`, paste it into the other)
+#   mini:       HOMEOSTAT_ULTRA_URLS in .env, e.g. http://Mac-Studio.local:8765
+#   ultra:      TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env, `claude` logged in
+
+set -euo pipefail
+cd "$(dirname "$0")"
+PROJECT="$(pwd)"
+
+ROLE="${1:-}"
+ACTION="${2:-install}"
+if [[ "$ROLE" != "mini" && "$ROLE" != "ultra" ]]; then
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+fi
+
+LABEL="com.homeostat.$ROLE"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+if [[ "$ACTION" == "--uninstall" ]]; then
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    rm -f "$PLIST"
+    echo "Removed $LABEL. Homeostat no longer starts at login on this Mac."
+    exit 0
+fi
+
+PY="$PROJECT/venv/bin/python"
+[[ -x "$PY" ]] || { echo "No venv: run  python3 -m venv venv && venv/bin/pip install -r requirements.txt"; exit 1; }
+REAL_PY="$("$PY" -c 'import os,sys; print(os.path.realpath(sys.executable))')"
+
+has_env() { grep -qE "^$1=.+" .env 2>/dev/null; }
+missing=()
+has_env HOMEOSTAT_PAIR_SECRET || missing+=("HOMEOSTAT_PAIR_SECRET (create: venv/bin/python main.py --new-pair-secret)")
+if [[ "$ROLE" == "mini" ]]; then
+    has_env HOMEOSTAT_ULTRA_URLS || missing+=("HOMEOSTAT_ULTRA_URLS (e.g. http://Mac-Studio.local:8765)")
+else
+    has_env TELEGRAM_BOT_TOKEN || missing+=("TELEGRAM_BOT_TOKEN")
+    has_env TELEGRAM_CHAT_ID || missing+=("TELEGRAM_CHAT_ID")
+    command -v claude >/dev/null || missing+=("the claude CLI on PATH (logged in)")
+fi
+if (( ${#missing[@]} )) && [[ "$ACTION" != "--dry-run" ]]; then
+    echo "Missing in .env / this Mac:"; printf '  - %s\n' "${missing[@]}"; exit 1
+fi
+
+mkdir -p "$PROJECT/data/logs"
+PROCESS_TYPE=$([[ "$ROLE" == "mini" ]] && echo Interactive || echo Standard)
+AGENT_PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+PLIST_XML="$(cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$PY</string>
+        <string>$PROJECT/main.py</string>
+        <string>--role</string>
+        <string>$ROLE</string>
+    </array>
+    <key>WorkingDirectory</key><string>$PROJECT</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>ProcessType</key><string>$PROCESS_TYPE</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>$AGENT_PATH</string>
+        <key>PYTHONUNBUFFERED</key><string>1</string>
+    </dict>
+    <key>StandardOutPath</key><string>$PROJECT/data/logs/$ROLE.launchd.log</string>
+    <key>StandardErrorPath</key><string>$PROJECT/data/logs/$ROLE.launchd.log</string>
+</dict>
+</plist>
+EOF
+)"
+
+if [[ "$ACTION" == "--dry-run" ]]; then
+    echo "$PLIST_XML"
+    (( ${#missing[@]} )) && { echo; echo "Would refuse to install; missing:"; printf '  - %s\n' "${missing[@]}"; }
+    exit 0
+fi
+
+mkdir -p "$(dirname "$PLIST")"
+printf '%s\n' "$PLIST_XML" > "$PLIST"
+plutil -lint "$PLIST" >/dev/null
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+launchctl bootstrap "$DOMAIN" "$PLIST"
+echo "Installed $LABEL: running now and at every login. Log: data/logs/$ROLE.log"
+
+if [[ "$ROLE" == "mini" ]]; then
+    cat <<EOF
+
+One-time permissions (macOS asks for them per program). In System Settings ->
+Privacy & Security, add this Python with the + button (Cmd+Shift+G to paste the path):
+
+    $REAL_PY
+
+  1. Accessibility       (to see F6 / F7 / F9 from any app)
+  2. Input Monitoring    (if listed)
+  3. Screen & System Audio Recording   (to take the screenshots)
+The first time F6 is pressed in a browser, macOS may also ask to let Python
+control Safari/Chrome (to read the page URL): allow it.
+
+Then restart the agent:  launchctl kickstart -k $DOMAIN/$LABEL
+EOF
+    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" || true
+else
+    cat <<EOF
+
+The first time the Mini connects, macOS may ask whether Python may accept
+incoming network connections: allow it. Check it is alive with:
+    tail -f data/logs/ultra.log
+EOF
+fi

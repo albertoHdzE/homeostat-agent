@@ -1367,6 +1367,25 @@ class ScreenshotManager:
         return best_text
 
     @staticmethod
+    def ocr_file(file_path: Path, image=None) -> str:
+        """Apple Vision OCR (accurate, keeps indentation) with the multi-pass
+        Tesseract extraction as fallback."""
+        try:
+            import perception
+            if perception.vision_available():
+                lines = [l for l in perception.vision_ocr(Path(file_path))
+                         if l.y1 > perception.MENU_BAR_BAND]
+                text = perception.layout_text(lines)
+                if text.strip():
+                    return text
+        except Exception as e:
+            ProvenanceLedger.record("vision_ocr_error", {"file": str(file_path), "error": str(e)})
+        if image is None:
+            with Image.open(file_path) as im:
+                return ScreenshotManager._extract_ocr_text(im)
+        return ScreenshotManager._extract_ocr_text(image)
+
+    @staticmethod
     def _normalize_ocr_text(text: str) -> str:
         return " ".join("".join(ch.lower() if ch.isalnum() else " " for ch in text).split())
 
@@ -1395,7 +1414,7 @@ class ScreenshotManager:
         phash = str(imagehash.phash(image))
         # OCR is expensive (dozens of tesseract passes). Callers can defer it
         # to the background OCR worker so the capture hotkey stays responsive.
-        ocr_text = self._extract_ocr_text(image) if extract_text else ""
+        ocr_text = self.ocr_file(file_path, image) if extract_text else ""
         captured = CapturedImage(
             index=idx,
             file_path=file_path,
@@ -1418,17 +1437,17 @@ class ScreenshotManager:
         return ScreenshotManager.load_image_files(sorted(directory.glob("*.png")))
 
     @staticmethod
-    def load_image_files(files: List[Path]) -> List[CapturedImage]:
+    def load_image_files(files: List[Path], ocr: bool = True) -> List[CapturedImage]:
         loaded_images: List[CapturedImage] = []
         for idx, file_path in enumerate(files, start=1):
-            image = Image.open(file_path)
-            loaded_images.append(CapturedImage(
-                index=idx,
-                file_path=file_path,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                phash=str(imagehash.phash(image)),
-                ocr_text=ScreenshotManager._extract_ocr_text(image),
-            ))
+            with Image.open(file_path) as image:
+                loaded_images.append(CapturedImage(
+                    index=idx,
+                    file_path=file_path,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    phash=str(imagehash.phash(image)),
+                    ocr_text=ScreenshotManager.ocr_file(file_path, image) if ocr else "",
+                ))
         return loaded_images
 
     @staticmethod
@@ -2588,8 +2607,7 @@ class ExamPipeline:
             try:
                 if img is None:
                     return
-                with Image.open(img.file_path) as image:
-                    img.ocr_text = ScreenshotManager._extract_ocr_text(image)
+                img.ocr_text = ScreenshotManager.ocr_file(img.file_path)
                 ProvenanceLedger.record("ocr_completed", {
                     "file": str(img.file_path),
                     "ocr_len": len(img.ocr_text),
@@ -3678,6 +3696,70 @@ Return ONLY valid JSON of the form:
 # Section 10: Entry Point & Listener Loop
 # =========================================================================
 
+def _role_logging(role: str) -> "logging.Logger":
+    import logging
+    from logging.handlers import RotatingFileHandler
+    log_dir = DATA_DIR / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(log_dir / f"{role}.log", maxBytes=2_000_000, backupCount=3)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    if sys.stderr.isatty():
+        root.addHandler(logging.StreamHandler())
+    return logging.getLogger(f"homeostat.{role}")
+
+
+def run_role(role: str) -> None:
+    """Headless roles, meant to run as LaunchAgents (see install-agent)."""
+    log = _role_logging(role)
+    import link
+    if role == "ultra":
+        import ultra
+        service = link.UltraService(
+            DATA_DIR / "jobs",
+            processor=lambda job_dir: ultra.process_job(job_dir, log=log.info))
+        httpd = link.serve(service, host=os.getenv("HOMEOSTAT_BIND", "0.0.0.0"))
+        log.info("Ultra listening on port %d (backend %s)",
+                 httpd.server_address[1], LLMClient.online_backend_label())
+        httpd.serve_forever()
+        return
+
+    import mini
+    agent = mini.MiniAgent(DATA_DIR / "outbox")
+    while True:
+        try:
+            ensure_macos_input_monitoring_trust()
+            break
+        except RuntimeError as e:
+            log.error("%s", e)
+            time.sleep(30)  # stay alive until permission is granted
+    agent.resend_pending()
+    MacOSHotkeyMonitor(agent.handle).start()
+    reachable = agent.client.find()
+    log.info("Mini ready: F6 capture, F7 send, F9 directive. Ultra: %s",
+             reachable or "not reachable now (batches will be processed here)")
+    agent.run_actions()
+
+
+def create_pair_secret() -> None:
+    import secrets
+    env_path = PROJECT_ROOT / ".env"
+    text = env_path.read_text() if env_path.exists() else ""
+    if re.search(r"(?m)^HOMEOSTAT_PAIR_SECRET=", text):
+        line = next(l for l in text.splitlines() if l.startswith("HOMEOSTAT_PAIR_SECRET="))
+        print("A pairing secret already exists in .env; its line is now on the clipboard.")
+    else:
+        line = f"HOMEOSTAT_PAIR_SECRET={secrets.token_urlsafe(32)}"
+        if text and not text.endswith("\n"):
+            text += "\n"
+        env_path.write_text(text + line + "\n")
+        print("Pairing secret created in .env; its line is now on the clipboard.")
+    subprocess.run(["pbcopy"], input=line, text=True)
+    print("Paste it (Cmd+V) as a new line in the other Mac's .env. It is not shown here.")
+
+
 def main() -> None:
     try:
         parser = argparse.ArgumentParser(description="Homeostat Agent problem-solving pipeline")
@@ -3686,7 +3768,36 @@ def main() -> None:
             type=str,
             help="Process PNG screenshots from an existing directory and exit",
         )
+        parser.add_argument(
+            "--ultra-process",
+            type=str, metavar="JOB_DIR",
+            help="Ultra mode: perceive a folder of screenshots (optional manifest.json), "
+                 "analyse it by topic or solve it as an exam, send the result to Telegram, and exit",
+        )
+        parser.add_argument("--no-send", action="store_true",
+                            help="With --ultra-process: print the result, do not send to Telegram")
+        parser.add_argument("--kind", choices=["research", "exam"],
+                            help="With --ultra-process: force the route instead of auto-detecting it")
+        parser.add_argument("--role", choices=["mini", "ultra"],
+                            help="Run headless as the capturing Mac (mini: F6/F7/F9, silent) or "
+                                 "the processing Mac (ultra: network service)")
+        parser.add_argument("--new-pair-secret", action="store_true",
+                            help="Create HOMEOSTAT_PAIR_SECRET in .env and copy that line to the "
+                                 "clipboard, to paste into the other Mac's .env")
         args = parser.parse_args()
+
+        if args.new_pair_secret:
+            create_pair_secret()
+            return
+        if args.role:
+            run_role(args.role)
+            return
+
+        if args.ultra_process:
+            import ultra
+            ultra.process_job(Path(args.ultra_process).expanduser().resolve(),
+                              send=not args.no_send, force_kind=args.kind)
+            return
 
         validate_runtime_compatibility()
         ocr_binary = configure_ocr_runtime()

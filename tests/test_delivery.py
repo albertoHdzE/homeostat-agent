@@ -1,0 +1,42 @@
+from delivery import TELEGRAM_MAX_CHARS, compose, fit_digest
+
+
+def test_digest_fits_watch_budget_in_bytes():
+    lines = ["Q1: No — can't ask about any chapter of a book",
+             "Q2: No fine-tuning needed; the blog is wrong",
+             "Q3: 4 initial tokens kept as attention sinks",
+             "Sinks absorb leftover softmax attention mass",
+             "Ñandú áéíóú accented text costs more bytes here"]
+    d = fit_digest("HOMEOSTAT · 4 shots · 1 topic", lines, budget=240)
+    assert len(d.encode()) <= 240
+    assert d.splitlines()[0] == "HOMEOSTAT · 4 shots · 1 topic"
+    assert "Q1:" in d
+
+
+def test_digest_counts_lines_left_out():
+    d = fit_digest("H", [f"line number {n} with some words" for n in range(20)], budget=120)
+    assert len(d.encode()) <= 120
+    assert "more on phone" in d.splitlines()[-1]
+
+
+def test_long_block_is_split_not_truncated():
+    paragraph = "\n".join(f"• point {n}: " + "x" * 80 for n in range(120))
+    msgs = compose("digest", ["<b>Title</b>", paragraph])
+    assert all(len(m) <= TELEGRAM_MAX_CHARS for m in msgs)
+    joined = "\n".join(msgs)
+    for n in range(120):
+        assert f"point {n}:" in joined
+
+
+def test_pre_block_stays_balanced_when_split():
+    code = "<pre>" + "\n".join(f"line_{n} = {n}  # " + "c" * 60 for n in range(150)) + "</pre>"
+    msgs = compose("digest", [code])
+    assert len(msgs) > 1
+    for m in msgs:
+        assert m.count("<pre>") == m.count("</pre>"), m[:80]
+        assert len(m) <= TELEGRAM_MAX_CHARS
+
+
+def test_fit_digest_without_header_starts_with_answers():
+    d = fit_digest("", ["1C 2A 3A", "Change: Q8→A"], budget=240)
+    assert d.splitlines() == ["1C 2A 3A", "Change: Q8→A"]

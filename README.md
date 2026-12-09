@@ -43,6 +43,35 @@ The longer-term research direction is complexity science proper: multiple intera
 - Answers are copied straight to the macOS clipboard for exact pasting (no transcription typos)
 - Every question, answer, code version, and event is stored in a SQLite database plus an append-only provenance log
 
+## Ultra mode: perception, analysis and delivery to Telegram
+
+Ultra mode is the processing side of a two-machine setup: one Mac captures, a more powerful Mac (the "Ultra") analyses and answers. It works on a **job folder** of screenshots:
+
+```
+job/shot-1.png, shot-2.png, ...        screenshots in capture order
+job/manifest.json (optional)           {"directive": "...", "shots": [{"file": "shot-1.png",
+                                         "app": "Safari", "window": "...", "url": "..."}]}
+```
+
+```
+venv/bin/python main.py --ultra-process path/to/job            # analyse and send to Telegram
+venv/bin/python main.py --ultra-process path/to/job --no-send  # print only
+venv/bin/python main.py --ultra-process path/to/job --kind exam  # force the route
+```
+
+1. **Perception** (`perception.py`, local, under a second for a few shots): Apple Vision OCR (English and Spanish, line positions kept; Tesseract fallback). Consecutive shots are compared line by line: lines that stay in place are UI (menu bar, address bar, sidebars) and are removed; lines that move by a common offset reveal a scroll, and only the new lines are stitched in. Shots become **documents** labelled with their source (URL, window, app). Side panels are moved out of the reading flow, and indentation is rebuilt from line positions so code keeps its structure. The F6/F7 pipeline uses the same Vision OCR.
+2. **Analysis** (`ultra.py`, one call to the model selected as the default backend): decides whether the session is **research** (papers, websites, mixed material) or a self-contained **exam**-style task. Research is grouped by topic, and both the explicit questions and the implied intent are answered (e.g. a blog claim checked against the paper). Exam tasks go through the existing solve -> execute -> verify pipeline.
+3. **Delivery** (`delivery.py`): one Telegram message. The top is a plain-text **watch digest** of at most 240 bytes, sized for watches that show about 256 bytes of a notification. Below it is the full formatted answer, split across messages only when it exceeds Telegram's 4,096 characters. Long code is attached as a file. The full result is also saved as `job/result.json`.
+
+### Two Macs: silent capture on one, processing on the other
+
+- **Mini** (`main.py --role mini`, `mini.py`): runs in the background with no window, sound or notification. **F6** silently captures the main display. It also records the app in front, the window title and, for Safari, Chrome, Brave, Edge and Arc, the page URL. **F7** sends the batch; the next F6 starts a new one. **F9** opens a small text box for a directive. The answer comes back on Telegram and in the clipboard. If the Ultra cannot be reached, the batch is processed on the Mini instead. Screenshots are deleted once the Ultra has them. A batch that cannot be delivered stays in `data/outbox` and is retried at the next start.
+- **Ultra** (`main.py --role ultra`, `link.py`): an HTTP service on port 8765 that queues jobs on disk (`data/jobs`) and processes them one at a time with `ultra.process_job`. Jobs interrupted by a restart are picked up again.
+- **Pairing:** every request carries `HOMEOSTAT_PAIR_SECRET` and is refused without it. Create the secret with `venv/bin/python main.py --new-pair-secret`, which writes it to `.env` and copies the line to the clipboard. Paste it into the other Mac's `.env`. The Mini finds the Ultra through `HOMEOSTAT_ULTRA_URLS` (e.g. `http://Your-Mac-Studio.local:8765`; Macs on the same network resolve `.local` names by themselves). Add a Tailscale address after it to reach the Ultra from outside the home network.
+- **Start at login:** `./install-agent ultra` on the processing Mac and `./install-agent mini` on the capturing one. Each installs a LaunchAgent that restarts itself if it stops and logs to `data/logs/<role>.log`. The Mini needs Accessibility, Input Monitoring and Screen Recording for its Python once; the installer prints the exact path. Remove with `./install-agent <role> --uninstall`.
+
+Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (see `.env.example`). A notification reaches a paired watch only when the chat is not open on the phone. Tests: `PYTHONPATH=. venv/bin/python -m pytest tests -q`.
+
 ## Requirements
 
 - macOS (the global hotkey monitor and clipboard integration are macOS-only)
