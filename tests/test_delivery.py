@@ -40,3 +40,15 @@ def test_pre_block_stays_balanced_when_split():
 def test_fit_digest_without_header_starts_with_answers():
     d = fit_digest("", ["1C 2A 3A", "Change: Q8→A"], budget=240)
     assert d.splitlines() == ["1C 2A 3A", "Change: Q8→A"]
+
+
+def test_only_the_first_message_notifies():
+    import delivery
+    tg = delivery.Telegram.__new__(delivery.Telegram)
+    tg.token, tg.chat_id = "t", "1"
+    sent = []
+    tg._post = lambda method, data, ctype: sent.append((method, data)) or {"ok": True}
+    tg.deliver("1A 2B", ["x" * 5000], attachments=[("solution.py", "print(1)")])
+    flags = [b'"disable_notification", "true"' in d or b"disable_notification=true" in d
+             or b'name="disable_notification"\r\n\r\ntrue' in d for _, d in sent]
+    assert len(sent) >= 3 and flags[0] is False and all(flags[1:])

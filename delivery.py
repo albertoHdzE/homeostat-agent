@@ -139,10 +139,11 @@ class Telegram:
         except urllib.error.URLError as e:
             raise RuntimeError(f"Telegram {method} failed: {type(e.reason).__name__}") from None
 
-    def send_html(self, text: str) -> None:
+    def send_html(self, text: str, silent: bool = False) -> None:
         data = urllib.parse.urlencode({
             "chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
             "link_preview_options": json.dumps({"is_disabled": True}),
+            "disable_notification": json.dumps(silent),
         }).encode()
         try:
             self._post("sendMessage", data, "application/x-www-form-urlencoded")
@@ -152,13 +153,16 @@ class Telegram:
             # Malformed HTML from upstream: fall back to plain text rather
             # than losing the answer.
             plain = urllib.parse.urlencode({
-                "chat_id": self.chat_id, "text": html.unescape(_strip_tags(text))}).encode()
+                "chat_id": self.chat_id, "text": html.unescape(_strip_tags(text)),
+                "disable_notification": json.dumps(silent)}).encode()
             self._post("sendMessage", plain, "application/x-www-form-urlencoded")
 
-    def send_document(self, filename: str, content: str, caption: str = "") -> None:
+    def send_document(self, filename: str, content: str, caption: str = "",
+                      silent: bool = False) -> None:
         boundary = uuid.uuid4().hex
         parts = []
-        for name, value in (("chat_id", self.chat_id), ("caption", caption[:1000])):
+        for name, value in (("chat_id", self.chat_id), ("caption", caption[:1000]),
+                            ("disable_notification", json.dumps(silent))):
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n')
         head = (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
                 f'filename="{filename}"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n')
@@ -169,12 +173,16 @@ class Telegram:
     def deliver(self, digest: str, blocks: Iterable[str],
                 attachments: Sequence[tuple] = ()) -> int:
         """Send the digest+blocks message(s), then any (filename, text)
-        attachments. Returns the number of messages sent."""
+        attachments. Returns the number of messages sent.
+
+        Only the first message (the one with the watch digest on top) makes a
+        notification; continuations and attachments arrive silently, so the
+        watch keeps showing the answer, not "solution.py" or a tail of text."""
         messages = compose(digest, blocks)
-        for m in messages:
-            self.send_html(m)
+        for n, m in enumerate(messages):
+            self.send_html(m, silent=n > 0)
         for filename, content in attachments:
-            self.send_document(filename, content)
+            self.send_document(filename, content, silent=True)
         return len(messages) + len(attachments)
 
 
