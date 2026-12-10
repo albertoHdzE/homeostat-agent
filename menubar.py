@@ -11,6 +11,10 @@ and updates the icon and its menu. It exits when the agent exits.
 The menu also turns Telegram delivery on or off (data/settings.json): with it
 off, answers only go to the clipboard and the fn+F3 bubble.
 
+While the screen is shared (Zoom, Teams, Google Meet and other calls), or with
+"Hold the bubble while presenting" on, the bubble stays closed and the icon
+shows no count, pulse, ✓ or dot. Answers are still saved for fn+F3 after.
+
 The icon is a template image: it follows the light/dark menu bar like the
 system icons. No Dock icon, no sound, no window.
 """
@@ -19,6 +23,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -45,6 +50,53 @@ def set_status(path: Path = STATUS, **fields) -> None:
         tmp.replace(path)
     except OSError:
         pass
+
+
+# Windows that call apps and browsers show only while you share your screen:
+# Zoom's share toolbar, Teams' sharing control bar, Chrome/Edge/Brave's "…is
+# sharing your screen" bar (Google Meet), Firefox's sharing indicator, etc.
+SHARING_RE = re.compile(
+    r"is sharing (your|a|this|the|an) (entire )?(screen|window|tab|application)"
+    r"|sharing indicator|share (toolbar|statusbar)|sharing control bar"
+    r"|you('| a)re (screen )?(sharing|presenting)|presenter toolbar", re.I)
+PIDFILE = DATA / "bubble.pid"
+
+
+def screen_sharing() -> str:
+    """The app sharing this Mac's screen right now, or "" (best effort)."""
+    try:
+        import Quartz
+        windows = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []
+    except Exception:
+        return ""
+    for w in windows:
+        if SHARING_RE.search(str(w.get("kCGWindowName") or "")):
+            return str(w.get("kCGWindowOwnerName") or "a call")
+    return ""
+
+
+def held() -> str:
+    """Why the bubble is held back now ("" when it may show): the screen is
+    shared, or "Hold while presenting" is on in the menu."""
+    if setting("hold", False):
+        return "presenting"
+    return screen_sharing()
+
+
+def close_bubble() -> bool:
+    """Close the bubble if it is open."""
+    try:
+        pid = int(PIDFILE.read_text())
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True).stdout
+    except (OSError, ValueError):
+        return False
+    if "bubble.py" not in cmd or pid == os.getpid():
+        return False
+    os.kill(pid, 15)
+    PIDFILE.unlink(missing_ok=True)
+    return True
 
 
 def setting(name: str, default=None, path: Path = SETTINGS):
@@ -120,6 +172,7 @@ def main(role: str) -> None:
             self.view = {"pulse": False}
             self.ticks = 0
             self.done_until = 0.0
+            self.held = ""
             self.poll()
             return self
 
@@ -133,13 +186,20 @@ def main(role: str) -> None:
         def tick_(self, timer):
             """20 times a second: the pulse; every half second: the status."""
             self.ticks += 1
+            if self.ticks % 30 == 0:            # every 1.5 s: is the screen shared?
+                held_now = held()
+                if held_now != self.held:
+                    self.held = held_now
+                    if held_now:
+                        close_bubble()
+                    self.seen = None            # redraw and rebuild the menu
             if self.ticks % 10 == 0:
                 if os.getppid() != parent:          # the agent is gone
                     NSApplication.sharedApplication().terminate_(None)
                     return
                 self.poll()
             button = self.item.button()
-            if self.view["pulse"]:
+            if self.view["pulse"] and not self.held:
                 phase = (time.monotonic() % PULSE_SECONDS) / PULSE_SECONDS
                 button.setAlphaValue_(0.675 + 0.325 * math.cos(2 * math.pi * phase))
             elif button.alphaValue() != 1.0:
@@ -156,6 +216,7 @@ def main(role: str) -> None:
                 st = {}
             st.setdefault("role", role)
             st["telegram"] = setting("telegram", True)
+            st["held"] = self.held
             key = json.dumps(st, sort_keys=True)
             if key == self.seen:
                 return
@@ -165,11 +226,20 @@ def main(role: str) -> None:
             if was_pulsing and not self.view["pulse"] and role == "mini":
                 self.done_until = time.monotonic() + DONE_SECONDS     # a brief ✓
             self.draw()
-            self.item.setMenu_(self.build(self.view["lines"], st["telegram"]))
+            lines = list(self.view["lines"])
+            if self.held == "presenting":
+                lines.insert(0, "Presenting: bubble and signals held")
+            elif self.held:
+                lines.insert(0, f"Screen shared ({self.held}): bubble and signals held")
+            self.item.setMenu_(self.build(lines, st["telegram"]))
 
         @objc.python_method
         def draw(self):
             button = self.item.button()
+            if self.held:                       # nothing that draws the eye on a shared screen
+                button.setImage_(self.image("circle.hexagongrid"))
+                button.setTitle_("")
+                return
             if self.done_until and not self.view["pulse"]:
                 button.setImage_(self.image("checkmark.circle"))
                 button.setTitle_("")
@@ -195,6 +265,8 @@ def main(role: str) -> None:
                 self.add(menu, "Show answers   fn+F3", "showAnswer:")
             tg = self.add(menu, "Send answers to Telegram", "toggleTelegram:")
             tg.setState_(1 if telegram else 0)
+            hold = self.add(menu, "Hold the bubble while presenting", "toggleHold:")
+            hold.setState_(1 if setting("hold", False) else 0)
             menu.addItem_(NSMenuItem.separatorItem())
             self.add(menu, "Open log", "openLog:")
             self.add(menu, "Restart Homeostat", "restart:")
@@ -210,6 +282,10 @@ def main(role: str) -> None:
         def toggleTelegram_(self, sender):
             set_setting("telegram", not setting("telegram", True))
             self.poll()
+
+        def toggleHold_(self, sender):
+            set_setting("hold", not setting("hold", False))
+            self.ticks = 29                     # re-check on the next tick
 
         def showAnswer_(self, sender):
             subprocess.Popen([sys.executable, str(ROOT / "bubble.py"),

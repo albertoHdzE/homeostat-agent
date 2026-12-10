@@ -3,7 +3,8 @@
 Started by the Mini agent on fn+F3 (python bubble.py data/last_answer.json)
 or from the menu bar icon; started again it closes (one bubble at a time).
 It opens on the newest answer; ‹ › (or the ← → keys) step through earlier
-ones, kept in data/answers/. Esc or ✕ closes it.
+ones, kept in data/answers/. Esc or ✕ closes it. It does not open while the
+screen is being shared (see menubar.held), and closes if sharing starts.
 
 It does not take focus away from the app you are in (a non-activating
 panel), has no Dock icon, and makes no sound. Text can be scrolled, selected
@@ -13,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +37,7 @@ TITLE_H = 18
 KEY_DOWN, LEFT, RIGHT = 10, 123, 124
 PIN_TOP, GROW_H = 8, 16     # NSAutoresizingMask bits
 ROOT = Path(__file__).resolve().parent
-PIDFILE = ROOT / "data" / "bubble.pid"
+PIDFILE = ROOT / "data" / "bubble.pid"     # same file as menubar.PIDFILE
 
 
 def load_answers(last_answer: Path) -> list:
@@ -219,33 +219,17 @@ class Viewer(NSObject):
         _quit()
 
 
-def _close_open_bubble() -> bool:
-    """fn+F3 and the menu bar both toggle: if a bubble is open, close it."""
-    try:
-        pid = int(PIDFILE.read_text())
-        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
-                             capture_output=True, text=True).stdout
-    except (OSError, ValueError):
-        return False
-    if "bubble.py" not in cmd or pid == os.getpid():
-        return False
-    os.kill(pid, 15)
-    PIDFILE.unlink(missing_ok=True)
-    return True
-
-
 def main(path: str) -> None:
-    if _close_open_bubble():
+    import menubar
+    if menubar.close_bubble():               # fn+F3 again: close
+        return
+    if menubar.held():                       # screen shared / presenting: not now
         return
     answers = load_answers(Path(path))
     if not answers:
         return
     PIDFILE.write_text(str(os.getpid()))
-    try:
-        import menubar
-        menubar.set_status(unread=False)        # the icon's "new answer" dot goes away
-    except Exception:
-        pass
+    menubar.set_status(unread=False)         # the icon's "new answer" dot goes away
 
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(ACCESSORY)

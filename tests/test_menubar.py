@@ -29,3 +29,13 @@ def test_settings_round_trip(tmp_path):
     assert menubar.setting("telegram", True, path) is True
     menubar.set_setting("telegram", False, path)
     assert menubar.setting("telegram", True, path) is False
+
+
+def test_screen_sharing_windows_are_recognised():
+    shared = ["meet.google.com is sharing your screen.", "teams.microsoft.com is sharing a window.",
+              "Firefox — Sharing Indicator", "zoom share toolbar window",
+              "Sharing control bar | Microsoft Teams", "You're screen sharing"]
+    ordinary = ["HackerRank Feedback", ".env — homeostat-agent", "Zoom Meeting",
+                "How screen sharing works - Google Search", "Notification Center"]
+    assert all(menubar.SHARING_RE.search(t) for t in shared)
+    assert not any(menubar.SHARING_RE.search(t) for t in ordinary)
