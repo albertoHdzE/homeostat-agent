@@ -260,6 +260,29 @@ class DoubleTapResolver:
         self._emit(action)
 
 
+def _hotkey_log():
+    import logging
+    return logging.getLogger("homeostat.hotkeys")
+
+
+def _secure_input_pid(Quartz: Any) -> int:
+    """PID of the app holding secure keyboard input, or 0."""
+    try:
+        session = Quartz.CGSessionCopyCurrentDictionary() or {}
+        return int(session.get("kCGSSessionSecureInputPID", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _process_name(pid: int) -> str:
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        return out.rsplit("/", 1)[-1] or "?"
+    except Exception:
+        return "?"
+
+
 class MacOSHotkeyMonitor:
     """Global hotkey monitor backed by a Quartz CGEventTap.
 
@@ -308,9 +331,27 @@ class MacOSHotkeyMonitor:
                 Quartz.CFRunLoopAddSource(
                     run_loop, loop_source, Quartz.kCFRunLoopDefaultMode)
                 Quartz.CGEventTapEnable(tap, True)
+                secure_pid = 0
                 while self._running.is_set():
                     Quartz.CFRunLoopRunInMode(
                         Quartz.kCFRunLoopDefaultMode, 0.5, False)
+                    # Self-repair: macOS can switch the tap off without telling
+                    # the callback; switch it back on within half a second.
+                    if not Quartz.CGEventTapIsEnabled(tap):
+                        _hotkey_log().warning("hotkey listener was off: switched back on")
+                        Quartz.CGEventTapEnable(tap, True)
+                    # Secure keyboard input (password fields, Terminal's Secure
+                    # Keyboard Entry, password managers) hides every key from
+                    # all listeners: say who holds it, so a missed key is explained.
+                    pid = _secure_input_pid(Quartz)
+                    if pid != secure_pid:
+                        if pid:
+                            _hotkey_log().warning(
+                                "secure keyboard input ON by %s (pid %d): macOS hides "
+                                "F-keys from Homeostat until it ends", _process_name(pid), pid)
+                        else:
+                            _hotkey_log().info("secure keyboard input OFF: hotkeys work again")
+                        secure_pid = pid
                 Quartz.CGEventTapEnable(tap, False)
                 Quartz.CFRunLoopRemoveSource(
                     run_loop, loop_source, Quartz.kCFRunLoopDefaultMode)
@@ -325,6 +366,9 @@ class MacOSHotkeyMonitor:
                 Quartz.kCGEventTapDisabledByTimeout,
                 Quartz.kCGEventTapDisabledByUserInput,
             ):
+                _hotkey_log().warning("hotkey listener disabled by macOS (%s): re-enabled",
+                                      "timeout" if event_type == Quartz.kCGEventTapDisabledByTimeout
+                                      else "user input")
                 # macOS disabled the tap (Space switch, slow callback, secure
                 # input, ...). Re-enable it so hotkeys keep working.
                 with self._tap_lock:

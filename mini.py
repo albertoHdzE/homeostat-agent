@@ -274,9 +274,12 @@ class MiniAgent:
             log.info("fn+F3: no answer yet")
             return
         import sys
+        (self.last_answer_path.parent / "logs").mkdir(exist_ok=True)
+        errors = open(self.last_answer_path.parent / "logs" / "bubble.log", "a")
         subprocess.Popen(
             [sys.executable, str(Path(__file__).with_name("bubble.py")), str(self.last_answer_path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=errors)
+        errors.close()
 
     # -- the menu bar icon ---------------------------------------------------
     def status(self, **fields) -> None:
@@ -314,6 +317,7 @@ class MiniAgent:
     def run_actions(self) -> None:
         while True:
             action = self.actions.get()
+            log.info("hotkey: %s", action)
             try:
                 if action == "capture":
                     self.on_capture()

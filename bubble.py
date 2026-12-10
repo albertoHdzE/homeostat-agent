@@ -400,10 +400,13 @@ def main(path: str) -> None:
     import menubar
     if menubar.close_bubble():               # fn+F3 again: close
         return
-    if menubar.held():                       # screen shared / presenting: not now
+    why = menubar.held()
+    if why:                                  # screen shared / presenting: not now
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} bubble held: {why}", file=sys.stderr)
         return
     answers = load_answers(Path(path))
     if not answers:
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} bubble: no answers yet", file=sys.stderr)
         return
     PIDFILE.write_text(str(os.getpid()))
     menubar.set_status(unread=False)         # the icon's "new answer" dot goes away
