@@ -1,10 +1,13 @@
-"""The answer bubble: a small floating panel with the last answer.
+"""The answer bubble: a small floating panel with the answers.
 
 Started by the Mini agent on fn+F3 (python bubble.py data/last_answer.json)
-and closed by fn+F3 again, Esc, or its close button. It does not take focus
-away from the app you are in (a non-activating panel), has no Dock icon, and
-makes no sound. Text can be scrolled, selected and copied; code is shown in a
-monospaced font.
+or from the menu bar icon; started again it closes (one bubble at a time).
+It opens on the newest answer; ‹ › (or the ← → keys) step through earlier
+ones, kept in data/answers/. Esc or ✕ closes it.
+
+It does not take focus away from the app you are in (a non-activating
+panel), has no Dock icon, and makes no sound. Text can be scrolled, selected
+and copied; code is shown in a monospaced font.
 """
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import objc
@@ -29,25 +33,40 @@ BORDERLESS, NONACTIVATING = 0, 1 << 7
 FLOATING_LEVEL = 3
 ACCESSORY = 1
 FONT_SIZE = 11.5
-PIDFILE = Path(__file__).resolve().parent / "data" / "bubble.pid"
+TITLE_H = 18
+KEY_DOWN, LEFT, RIGHT = 10, 123, 124
+PIN_TOP, GROW_H = 8, 16     # NSAutoresizingMask bits
+ROOT = Path(__file__).resolve().parent
+PIDFILE = ROOT / "data" / "bubble.pid"
 
 
-class Bubble(NSPanel):
-    def canBecomeKeyWindow(self):          # selection and Esc work...
-        return True
+def load_answers(last_answer: Path) -> list:
+    """Oldest first; the newest is last. Falls back to the last answer alone."""
+    answers = []
+    folder = last_answer.parent / "answers"
+    for p in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            answers.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            pass
+    if not answers and last_answer.exists():
+        answers.append(json.loads(last_answer.read_text()))
+    return answers
 
-    def canBecomeMainWindow(self):         # ...without activating the app
-        return False
 
-    def cancelOperation_(self, sender):    # Esc
-        PIDFILE.unlink(missing_ok=True)
-        NSApp.terminate_(None)
-
-
-class Closer(NSObject):
-    def close_(self, sender):
-        PIDFILE.unlink(missing_ok=True)
-        NSApp.terminate_(None)
+def heading(answer: dict, i: int, n: int) -> str:
+    when = answer.get("at") or ""
+    day = answer.get("date")
+    if day and day != datetime.now().strftime("%Y-%m-%d"):
+        try:
+            when = datetime.strptime(day, "%Y-%m-%d").strftime("%b %-d ") + when
+        except ValueError:
+            pass
+    head = " · ".join(x for x in (f"{i + 1}/{n}" if n > 1 else "", when.strip(),
+                                  answer.get("title")) if x)
+    if answer.get("telegram_error"):
+        head += "  (not on Telegram)"
+    return head or "Last answer"
 
 
 def styled(text: str) -> NSMutableAttributedString:
@@ -65,6 +84,139 @@ def styled(text: str) -> NSMutableAttributedString:
         out.appendAttributedString_(
             NSAttributedString.alloc().initWithString_attributes_(line, code if in_code else body))
     return out
+
+
+def _quit() -> None:
+    PIDFILE.unlink(missing_ok=True)
+    NSApp.terminate_(None)
+
+
+class Bubble(NSPanel):
+    def canBecomeKeyWindow(self):          # selection and keys work...
+        return True
+
+    def canBecomeMainWindow(self):         # ...without activating the app
+        return False
+
+    def cancelOperation_(self, sender):    # Esc
+        _quit()
+
+    def sendEvent_(self, event):           # ← → before the text view takes them
+        if event.type() == KEY_DOWN and event.keyCode() in (LEFT, RIGHT):
+            self.delegate().step_(-1 if event.keyCode() == LEFT else 1)
+            return
+        objc.super(Bubble, self).sendEvent_(event)
+
+
+class Viewer(NSObject):
+    def initWith_(self, answers):
+        self = objc.super(Viewer, self).init()
+        self.answers = answers
+        self.i = len(answers) - 1
+        self.screen = NSScreen.mainScreen().visibleFrame()
+        self.max_h = self.screen.size.height * HEIGHT_SHARE
+        self.text_w = WIDTH - 2 * PAD
+        h = 120
+        panel = Bubble.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, WIDTH, h), BORDERLESS | NONACTIVATING, NSBackingStoreBuffered, False)
+        panel.setLevel_(FLOATING_LEVEL)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(True)
+        panel.setAlphaValue_(ALPHA)
+        panel.setHidesOnDeactivate_(False)
+        panel.setDelegate_(self)
+        self.panel = panel
+
+        fx = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, h))
+        fx.setMaterial_(13)        # HUD window
+        fx.setBlendingMode_(0)     # behind window
+        fx.setState_(1)            # always active
+        fx.setWantsLayer_(True)
+        fx.layer().setCornerRadius_(10)
+        fx.layer().setMasksToBounds_(True)
+        panel.setContentView_(fx)
+
+        top = h - PAD - TITLE_H
+        x = PAD
+        self.prev = self.next = None
+        if len(answers) > 1:
+            self.prev = self.small_button("‹", "older:", x, top)
+            self.next = self.small_button("›", "newer:", x + 18, top)
+            fx.addSubview_(self.prev)
+            fx.addSubview_(self.next)
+            x += 40
+        self.title = NSTextField.labelWithString_("")
+        self.title.setFont_(NSFont.systemFontOfSize_weight_(FONT_SIZE - 0.5, 0.3))
+        self.title.setTextColor_(NSColor.secondaryLabelColor())
+        self.title.setFrame_(NSMakeRect(x, top, WIDTH - x - PAD - 24, TITLE_H))
+        self.title.setAutoresizingMask_(PIN_TOP)
+        self.title.cell().setLineBreakMode_(4)      # truncate the tail
+        fx.addSubview_(self.title)
+        fx.addSubview_(self.small_button("✕", "close:", WIDTH - PAD - 20, top))
+
+        scroll_h = h - TITLE_H - 2 * PAD - 2
+        self.scroll = NSScrollView.alloc().initWithFrame_(
+            NSMakeRect(PAD, PAD, self.text_w, scroll_h))
+        self.scroll.setHasVerticalScroller_(True)
+        self.scroll.setDrawsBackground_(False)
+        self.scroll.setBorderType_(0)
+        self.scroll.setAutoresizingMask_(GROW_H)
+        self.tv = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, self.text_w, 10))
+        self.tv.setEditable_(False)
+        self.tv.setSelectable_(True)
+        self.tv.setDrawsBackground_(False)
+        self.tv.textContainer().setWidthTracksTextView_(True)
+        self.scroll.setDocumentView_(self.tv)
+        fx.addSubview_(self.scroll)
+        self.show()
+        return self
+
+    @objc.python_method
+    def small_button(self, label, action, x, y):
+        b = NSButton.buttonWithTitle_target_action_(label, self, action)
+        b.setBordered_(False)
+        arrow = label in ("‹", "›")
+        b.setFont_(NSFont.systemFontOfSize_(FONT_SIZE + (2 if arrow else -1)))
+        b.setFrame_(NSMakeRect(x, y, 18 if arrow else 20, TITLE_H))
+        b.setAutoresizingMask_(PIN_TOP)
+        return b
+
+    @objc.python_method
+    def show(self):
+        answer = self.answers[self.i]
+        n = len(self.answers)
+        self.title.setStringValue_(heading(answer, self.i, n))
+        if self.prev is not None:
+            self.prev.setEnabled_(self.i > 0)
+            self.next.setEnabled_(self.i < n - 1)
+        self.tv.textStorage().setAttributedString_(styled(answer.get("text", "")))
+        lm, tc = self.tv.layoutManager(), self.tv.textContainer()
+        lm.ensureLayoutForTextContainer_(tc)
+        text_h = lm.usedRectForTextContainer_(tc).size.height + 8
+        height = min(self.max_h, text_h + TITLE_H + 2 * PAD + 2)
+        s = self.screen
+        self.panel.setFrame_display_(NSMakeRect(
+            s.origin.x + s.size.width - WIDTH - MARGIN,
+            s.origin.y + s.size.height - height - MARGIN, WIDTH, height), True)
+        scroll_h = height - TITLE_H - 2 * PAD - 2
+        self.tv.setFrame_(NSMakeRect(0, 0, self.text_w, max(text_h, scroll_h)))
+        self.tv.scrollRangeToVisible_((0, 0))
+
+    def step_(self, delta):
+        i = max(0, min(len(self.answers) - 1, self.i + delta))
+        if i != self.i:
+            self.i = i
+            self.show()
+
+    def older_(self, sender):
+        self.step_(-1)
+
+    def newer_(self, sender):
+        self.step_(1)
+
+    def close_(self, sender):
+        _quit()
 
 
 def _close_open_bubble() -> bool:
@@ -85,75 +237,21 @@ def _close_open_bubble() -> bool:
 def main(path: str) -> None:
     if _close_open_bubble():
         return
+    answers = load_answers(Path(path))
+    if not answers:
+        return
     PIDFILE.write_text(str(os.getpid()))
-    answer = json.loads(Path(path).read_text())
-    head = " · ".join(x for x in (answer.get("at"), answer.get("title")) if x)
-    if answer.get("telegram_error"):
-        head += "  (not on Telegram)"
+    try:
+        import menubar
+        menubar.set_status(unread=False)        # the icon's "new answer" dot goes away
+    except Exception:
+        pass
 
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(ACCESSORY)
-
-    screen = NSScreen.mainScreen().visibleFrame()
-    max_h = screen.size.height * HEIGHT_SHARE
-    text_w = WIDTH - 2 * PAD
-
-    tv = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, text_w, 10))
-    tv.setEditable_(False)
-    tv.setSelectable_(True)
-    tv.setDrawsBackground_(False)
-    tv.textStorage().setAttributedString_(styled(answer.get("text", "")))
-    tv.textContainer().setWidthTracksTextView_(True)
-    tv.layoutManager().ensureLayoutForTextContainer_(tv.textContainer())
-    text_h = tv.layoutManager().usedRectForTextContainer_(tv.textContainer()).size.height + 8
-
-    title_h = 18
-    height = min(max_h, text_h + title_h + 2 * PAD + 2)
-    x = screen.origin.x + screen.size.width - WIDTH - MARGIN
-    y = screen.origin.y + screen.size.height - height - MARGIN
-
-    panel = Bubble.alloc().initWithContentRect_styleMask_backing_defer_(
-        NSMakeRect(x, y, WIDTH, height), BORDERLESS | NONACTIVATING, NSBackingStoreBuffered, False)
-    panel.setLevel_(FLOATING_LEVEL)
-    panel.setOpaque_(False)
-    panel.setBackgroundColor_(NSColor.clearColor())
-    panel.setHasShadow_(True)
-    panel.setAlphaValue_(ALPHA)
-    panel.setHidesOnDeactivate_(False)
-
-    fx = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, height))
-    fx.setMaterial_(13)        # HUD window
-    fx.setBlendingMode_(0)     # behind window
-    fx.setState_(1)            # always active
-    fx.setWantsLayer_(True)
-    fx.layer().setCornerRadius_(10)
-    fx.layer().setMasksToBounds_(True)
-    panel.setContentView_(fx)
-
-    title = NSTextField.labelWithString_(head or "Last answer")
-    title.setFont_(NSFont.systemFontOfSize_weight_(FONT_SIZE - 0.5, 0.3))
-    title.setTextColor_(NSColor.secondaryLabelColor())
-    title.setFrame_(NSMakeRect(PAD, height - PAD - title_h, WIDTH - 2 * PAD - 28, title_h))
-    fx.addSubview_(title)
-
-    closer = Closer.alloc().init()
-    button = NSButton.buttonWithTitle_target_action_("✕", closer, "close:")
-    button.setBordered_(False)
-    button.setFrame_(NSMakeRect(WIDTH - PAD - 20, height - PAD - title_h, 20, title_h))
-    button.setFont_(NSFont.systemFontOfSize_(FONT_SIZE - 1))
-    fx.addSubview_(button)
-
-    scroll_h = height - title_h - 2 * PAD - 2
-    scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(PAD, PAD, text_w, scroll_h))
-    scroll.setHasVerticalScroller_(True)
-    scroll.setDrawsBackground_(False)
-    scroll.setBorderType_(0)
-    tv.setFrame_(NSMakeRect(0, 0, text_w, max(text_h, scroll_h)))
-    scroll.setDocumentView_(tv)
-    fx.addSubview_(scroll)
-
-    panel.orderFrontRegardless()
-    panel.makeKeyWindow()
+    viewer = Viewer.alloc().initWith_(answers)
+    viewer.panel.orderFrontRegardless()
+    viewer.panel.makeKeyWindow()
     try:
         app.run()
     finally:

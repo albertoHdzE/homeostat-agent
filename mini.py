@@ -4,13 +4,15 @@ Runs in the background with no window, no sounds and no notifications.
   F6  take a screenshot (silently) into the current batch, with the app,
       window title and page URL that were in front
   F7  send the batch to the Ultra; the answer arrives on Telegram (watch) and
-      in this Mac's clipboard. The next F6 starts a new batch.
-  F3  show the last answer in a small bubble on this Mac; F3 again hides it.
+      in this Mac's clipboard. The next F6 starts a new batch. With "Send
+      answers to Telegram" off in the menu bar icon, only the clipboard and
+      the bubble get it.
+  F3  show the answers in a small bubble on this Mac (newest first, ‹ › for
+      earlier ones, kept in data/answers); F3 again hides it.
   F9  attach a typed directive to the current batch (small native text box)
 
 If the Ultra cannot be reached, the batch is processed here instead, so an
-answer always comes back. Screenshots are deleted from this Mac once the
-Ultra has them (or once they are processed here): the Mini keeps no history.
+answer always comes back. Delivered batches are moved to data/sent.
 Batches that could not be sent or processed stay in data/outbox and are
 retried at the next start.
 """
@@ -113,6 +115,9 @@ def to_clipboard(text: str) -> None:
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
+KEEP_ANSWERS = 200       # answers kept for the bubble's history
+
+
 class MiniAgent:
     def __init__(self, outbox: Path,
                  client: Optional[link.UltraClient] = None,
@@ -182,12 +187,16 @@ class MiniAgent:
         if batch is None or not self._manifest(batch)["shots"]:
             log.info("F7 with no screenshots: nothing to send")
             return None
+        if not telegram_on():
+            manifest = self._manifest(batch)
+            manifest["send"] = False          # answers only to the clipboard and the bubble
+            self._save_manifest(batch, manifest)
         (batch / "sealed").touch()
         t = threading.Thread(target=self._deliver, args=(batch,), name=f"send-{batch.name}",
                              daemon=True)
         self.senders.append(t)
         t.start()
-        self.status(shots=0)
+        self.status(shots=0, error=None)
         return t
 
     # -- delivery ------------------------------------------------------------
@@ -215,6 +224,7 @@ class MiniAgent:
                 else:
                     log.warning("job %s ended with %s", job_id, st)
                     if st.get("status") == "error":
+                        self.status(error=str(st.get("error", ""))[:200])
                         self.alert(f"Ultra could not process the batch: {st.get('error', '')[:200]}")
                 return
             log.info("Ultra not reachable (%s): processing %s here",
@@ -226,6 +236,7 @@ class MiniAgent:
             self._archive(batch)
         except Exception as e:
             log.exception("delivery of %s failed; kept for retry", batch.name)
+            self.status(error=f"batch kept for retry: {type(e).__name__}")
             self.alert(f"Batch kept on the Mini for retry: {type(e).__name__}: {str(e)[:150]}")
 
     # -- the last answer, for the F3 bubble ---------------------------------
@@ -237,13 +248,21 @@ class MiniAgent:
         text = result.get("answer_text") or result.get("digest") or ""
         if not text:
             return
+        now = datetime.now()
         answer = {"title": result.get("title") or "", "kind": result.get("kind") or "",
-                  "at": datetime.now().strftime("%H:%M"), "text": text,
+                  "date": now.strftime("%Y-%m-%d"), "at": now.strftime("%H:%M"), "text": text,
                   "telegram_error": result.get("telegram_error")}
+        data = json.dumps(answer, ensure_ascii=False)
         tmp = self.last_answer_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(answer, ensure_ascii=False))
+        tmp.write_text(data)
         tmp.replace(self.last_answer_path)
-        self.status(last=" · ".join(x for x in (answer["at"], answer["title"]) if x))
+        history = self.last_answer_path.parent / "answers"     # the bubble's ‹ ›
+        history.mkdir(exist_ok=True)
+        (history / f"{now.strftime('%Y%m%d-%H%M%S-%f')}.json").write_text(data)
+        for old in sorted(history.glob("*.json"))[:-KEEP_ANSWERS]:
+            old.unlink(missing_ok=True)
+        self.status(last=" · ".join(x for x in (answer["at"], answer["title"]) if x),
+                    unread=True, error=None)
         if result.get("telegram_error"):
             log.warning("Telegram failed (%s): the answer is on the clipboard and in fn+F3",
                         result["telegram_error"])
@@ -313,7 +332,15 @@ def _process_locally(batch: Path) -> dict:
     return ultra.process_job(batch, send=True, log=log.info)
 
 
+def telegram_on() -> bool:
+    """The menu bar's "Send answers to Telegram" (on unless turned off)."""
+    import menubar
+    return menubar.setting("telegram", True) is not False
+
+
 def _telegram_alert(text: str) -> None:
+    if not telegram_on():
+        return                      # quiet mode: the icon shows the problem instead
     try:
         import delivery
         tg = delivery.Telegram()

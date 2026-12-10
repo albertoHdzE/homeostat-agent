@@ -167,3 +167,20 @@ def test_mini_remembers_the_last_answer_for_the_bubble(tmp_path):
                      "telegram_error": "Telegram sendMessage failed: ConnectionResetError"})
     saved = json.loads(agent.last_answer_path.read_text())
     assert saved["text"].startswith("1C 2A") and saved["title"] == "Quiz" and saved["telegram_error"]
+    agent._remember({"title": "Code", "kind": "exam", "answer_text": "✓ code"})
+    history = sorted((tmp_path / "answers").glob("*.json"))
+    assert [json.loads(p.read_text())["title"] for p in history] == ["Quiz", "Code"]
+
+
+def test_telegram_off_in_the_menu_marks_the_batch(tmp_path, monkeypatch):
+    import mini
+    monkeypatch.setattr(mini, "telegram_on", lambda: False)
+    agent = mini.MiniAgent(tmp_path / "outbox", client=link.UltraClient(urls=[], secret="x" * 16),
+                           capture=lambda p: _png(p, 90), context=dict,
+                           local_processor=lambda b: {"digest": "ok"},
+                           clipboard=lambda t: None, alert=lambda t: None)
+    agent.on_capture()
+    batch = agent.batch
+    agent.on_send().join(timeout=20)
+    manifest = json.loads((tmp_path / "sent" / batch.name / "manifest.json").read_text())
+    assert manifest["send"] is False

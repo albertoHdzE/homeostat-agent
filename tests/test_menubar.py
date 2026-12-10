@@ -8,15 +8,24 @@ def test_status_merges_and_icon_follows_the_batch(tmp_path):
     menubar.set_status(path, shots=3)
     import json
     st = json.loads(path.read_text())
-    symbol, text, lines = menubar.describe(st)
-    assert (symbol, text) == ("circle.hexagongrid.fill", "3")
-    assert "Mac Studio connected" in lines
-    symbol, text, _ = menubar.describe({**st, "shots": 0, "sending": 1})
-    assert (symbol, text) == ("arrow.up.circle", "")
+    v = menubar.describe(st)
+    assert (v["symbol"], v["text"], v["pulse"]) == ("circle.hexagongrid.fill", "3", False)
+    assert "Mac Studio connected" in v["lines"]
+    v = menubar.describe({**st, "shots": 0, "sending": 1})
+    assert v["pulse"] and v["text"] == ""
+    v = menubar.describe({**st, "shots": 0, "unread": True})
+    assert v["text"] == "•" and not v["pulse"]
 
 
 def test_ultra_shows_work():
-    symbol, _, lines = menubar.describe({"role": "ultra", "working": "j1", "working_shots": 5,
-                                         "queued": 1, "last": "17:42 · Quiz"})
-    assert symbol == "gearshape.2"
-    assert lines[0].startswith("Working") and "Last: 17:42 · Quiz" in lines
+    v = menubar.describe({"role": "ultra", "working": "j1", "working_shots": 5,
+                          "queued": 1, "last": "17:42 · Quiz"})
+    assert v["pulse"]
+    assert v["lines"][0].startswith("Working") and "Last: 17:42 · Quiz" in v["lines"]
+
+
+def test_settings_round_trip(tmp_path):
+    path = tmp_path / "settings.json"
+    assert menubar.setting("telegram", True, path) is True
+    menubar.set_setting("telegram", False, path)
+    assert menubar.setting("telegram", True, path) is False

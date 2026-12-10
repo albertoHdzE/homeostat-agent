@@ -4,8 +4,12 @@ Started by the agent (main.py --role mini|ultra) as a child process. The agent
 writes data/status.json with set_status(); this process reads it every second
 and updates the icon and its menu. It exits when the agent exits.
 
-    Mini   ◎ idle · ◉ 3  (screenshots in the batch) · ↑ sending
-    Ultra  ◎ idle · ⚙ working on a batch
+    Mini   idle · ◉ 3 (screenshots in the batch) · slow pulse while the batch
+           is worked on · a brief ✓ when done · • until the answer is read
+    Ultra  idle · slow pulse while working on a batch
+
+The menu also turns Telegram delivery on or off (data/settings.json): with it
+off, answers only go to the clipboard and the fn+F3 bubble.
 
 The icon is a template image: it follows the light/dark menu bar like the
 system icons. No Dock icon, no sound, no window.
@@ -13,14 +17,19 @@ system icons. No Dock icon, no sound, no window.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 STATUS = DATA / "status.json"
+SETTINGS = DATA / "settings.json"
+PULSE_SECONDS = 1.8     # one slow breath of the icon while a batch is worked on
+DONE_SECONDS = 2.5      # the ✓ shown when a batch finishes, before the dot
 
 
 def set_status(path: Path = STATUS, **fields) -> None:
@@ -38,8 +47,21 @@ def set_status(path: Path = STATUS, **fields) -> None:
         pass
 
 
-def describe(st: dict) -> tuple[str, str, list[str]]:
-    """(SF Symbol, text beside the icon, status lines for the menu)."""
+def setting(name: str, default=None, path: Path = SETTINGS):
+    """A user setting from data/settings.json (changed from the menu)."""
+    try:
+        return json.loads(path.read_text()).get(name, default)
+    except (OSError, ValueError):
+        return default
+
+
+def set_setting(name: str, value, path: Path = SETTINGS) -> None:
+    set_status(path, **{name: value})
+
+
+def describe(st: dict) -> dict:
+    """What the icon shows: symbol, text beside it, menu lines, and whether it
+    pulses (work in progress)."""
     role = st.get("role", "mini")
     lines = []
     if role == "ultra":
@@ -48,32 +70,35 @@ def describe(st: dict) -> tuple[str, str, list[str]]:
             lines.append(f"Working on a batch ({st.get('working_shots', '?')} screenshots)")
             if queued:
                 lines.append(f"{queued} more waiting")
-            symbol = "gearshape.2"
         else:
             lines.append("Waiting for batches from the Mini")
-            symbol = "circle.hexagongrid"
         if st.get("last"):
             lines.append(f"Last: {st['last']}")
-        return symbol, "", lines
+        return {"symbol": "circle.hexagongrid", "text": "", "lines": lines,
+                "pulse": bool(working)}
 
-    shots, sending = st.get("shots", 0), st.get("sending", 0)
-    ultra = st.get("ultra")
+    shots, sending, ultra = st.get("shots", 0), st.get("sending", 0), st.get("ultra")
+    symbol, text = "circle.hexagongrid", ""
     if sending:
-        symbol = "arrow.up.circle"
-        lines.append("Sending / waiting for the answer")
+        lines.append("Working on your batch…")
     elif shots:
-        symbol = "circle.hexagongrid.fill"
+        symbol, text = "circle.hexagongrid.fill", str(shots)
         lines.append(f"{shots} screenshot{'s' if shots != 1 else ''} in this batch (fn+F7 sends)")
     else:
-        symbol = "circle.hexagongrid"
         lines.append("Ready: fn+F6 capture, fn+F7 send")
+    if st.get("error") and not sending:
+        symbol = "exclamationmark.triangle"
+        lines.append(f"Problem: {st['error'][:80]}")
+    elif st.get("unread") and not sending and not shots:
+        text = "•"                                   # a new answer waits in the bubble
+        lines.append("New answer: fn+F3 to read it")
     if ultra is True:
         lines.append("Mac Studio connected")
     elif ultra is False:
         lines.append("Mac Studio not reachable: answers are made here")
     if st.get("last"):
         lines.append(f"Last: {st['last']}")
-    return symbol, (str(shots) if shots and not sending else ""), lines
+    return {"symbol": symbol, "text": text, "lines": lines, "pulse": bool(sending)}
 
 
 def main(role: str) -> None:
@@ -90,8 +115,12 @@ def main(role: str) -> None:
             self = objc.super(Controller, self).init()
             self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(
                 NSVariableStatusItemLength)
+            self.item.button().setToolTip_("Homeostat")
             self.seen = None
-            self.refresh_(None)
+            self.view = {"pulse": False}
+            self.ticks = 0
+            self.done_until = 0.0
+            self.poll()
             return self
 
         @objc.python_method
@@ -101,28 +130,56 @@ def main(role: str) -> None:
                 img.setTemplate_(True)
             return img
 
-        def refresh_(self, timer):
-            if os.getppid() != parent:          # the agent is gone
-                NSApplication.sharedApplication().terminate_(None)
-                return
+        def tick_(self, timer):
+            """20 times a second: the pulse; every half second: the status."""
+            self.ticks += 1
+            if self.ticks % 10 == 0:
+                if os.getppid() != parent:          # the agent is gone
+                    NSApplication.sharedApplication().terminate_(None)
+                    return
+                self.poll()
+            button = self.item.button()
+            if self.view["pulse"]:
+                phase = (time.monotonic() % PULSE_SECONDS) / PULSE_SECONDS
+                button.setAlphaValue_(0.675 + 0.325 * math.cos(2 * math.pi * phase))
+            elif button.alphaValue() != 1.0:
+                button.setAlphaValue_(1.0)
+            if self.done_until and time.monotonic() > self.done_until:
+                self.done_until = 0.0
+                self.draw()
+
+        @objc.python_method
+        def poll(self):
             try:
                 st = json.loads(STATUS.read_text())
             except (OSError, ValueError):
                 st = {}
             st.setdefault("role", role)
+            st["telegram"] = setting("telegram", True)
             key = json.dumps(st, sort_keys=True)
             if key == self.seen:
                 return
             self.seen = key
-            symbol, text, lines = describe(st)
-            button = self.item.button()
-            button.setImage_(self.image(symbol))
-            button.setTitle_(f" {text}" if text else "")
-            button.setToolTip_("Homeostat")
-            self.item.setMenu_(self.build(lines))
+            was_pulsing = self.view["pulse"]
+            self.view = describe(st)
+            if was_pulsing and not self.view["pulse"] and role == "mini":
+                self.done_until = time.monotonic() + DONE_SECONDS     # a brief ✓
+            self.draw()
+            self.item.setMenu_(self.build(self.view["lines"], st["telegram"]))
 
         @objc.python_method
-        def build(self, lines):
+        def draw(self):
+            button = self.item.button()
+            if self.done_until and not self.view["pulse"]:
+                button.setImage_(self.image("checkmark.circle"))
+                button.setTitle_("")
+                return
+            button.setImage_(self.image(self.view["symbol"]))
+            text = self.view["text"]
+            button.setTitle_(f" {text}" if text else "")
+
+        @objc.python_method
+        def build(self, lines, telegram):
             menu = NSMenu.alloc().init()
             menu.setAutoenablesItems_(False)
             head = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -135,7 +192,10 @@ def main(role: str) -> None:
                 menu.addItem_(it)
             menu.addItem_(NSMenuItem.separatorItem())
             if role == "mini":
-                self.add(menu, "Show last answer   fn+F3", "showAnswer:")
+                self.add(menu, "Show answers   fn+F3", "showAnswer:")
+            tg = self.add(menu, "Send answers to Telegram", "toggleTelegram:")
+            tg.setState_(1 if telegram else 0)
+            menu.addItem_(NSMenuItem.separatorItem())
             self.add(menu, "Open log", "openLog:")
             self.add(menu, "Restart Homeostat", "restart:")
             return menu
@@ -145,6 +205,11 @@ def main(role: str) -> None:
             it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
             it.setTarget_(self)
             menu.addItem_(it)
+            return it
+
+        def toggleTelegram_(self, sender):
+            set_setting("telegram", not setting("telegram", True))
+            self.poll()
 
         def showAnswer_(self, sender):
             subprocess.Popen([sys.executable, str(ROOT / "bubble.py"),
@@ -162,7 +227,7 @@ def main(role: str) -> None:
     app.setActivationPolicy_(1)          # accessory: no Dock icon
     controller = Controller.alloc().init()
     NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-        1.0, controller, "refresh:", None, True)
+        0.05, controller, "tick:", None, True)
     app.run()
 
 

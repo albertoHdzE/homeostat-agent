@@ -379,7 +379,10 @@ def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = No
     log("\n[ULTRA] watch digest (" + str(len(digest.encode())) + " bytes):\n" + digest)
     manifest = job_dir / "manifest.json"
     if manifest.exists() and json.loads(manifest.read_text()).get("send") is False:
-        send = False
+        send = False                # the Mini's menu: Telegram off
+    import menubar
+    if menubar.setting("telegram", True) is False:
+        send = False                # this Mac's menu: Telegram off
     if send:
         tg = delivery.Telegram()
         if not tg.configured:
