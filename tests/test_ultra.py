@@ -37,3 +37,13 @@ def test_answer_text_for_the_bubble_keeps_code_and_drops_html():
                           [("solution_1.py", "print(3)")])
     assert t.startswith("1A 2B") and "<b>" not in t and "<i>" not in t
     assert "```\nx = 1\ny = 2\n```" in t and "solution_1.py\n```\nprint(3)\n```" in t
+
+
+def test_coding_challenge_is_one_task_even_with_two_parts():
+    import types
+    import ultra
+    doc = types.SimpleNamespace(text="Complete the oddNumbers function below.\nFunction Description\n"
+                                     "Sample Input 1\n2\n5\nSample Output 1\n3\n5\nConstraints\n")
+    assert ultra.looks_like_coding_task(types.SimpleNamespace(documents=[doc]))
+    quiz = types.SimpleNamespace(text="1. Choose the right answer.\nA) yes\nB) no\n2. Why?\n")
+    assert not ultra.looks_like_coding_task(types.SimpleNamespace(documents=[quiz]))

@@ -22,6 +22,7 @@ Job folder format (also used later by the network service):
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -108,6 +109,19 @@ class Analysis(pydantic.BaseModel):
     topics: List[Topic] = pydantic.Field(default_factory=list)
     watch_digest: List[str] = pydantic.Field(default_factory=list)
     caveats: List[str] = pydantic.Field(default_factory=list)
+
+
+# A coding challenge is one task even when the model lists its parts (or its
+# sample cases) as several questions: it must reach the verifying solver.
+_CODING_MARKERS = re.compile(
+    r"Sample (Input|Output)|Function Description|Complete the \w+ function|"
+    r"Constraints\s*$|Input Format|Output Format|class Solution\b|def \w+\(|"
+    r"public static \w+|Example \d+:\s*$", re.I | re.M)
+
+
+def looks_like_coding_task(perceived) -> bool:
+    text = "\n".join(d.text for d in perceived.documents)
+    return len({m.group(0).lower() for m in _CODING_MARKERS.finditer(text)}) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +342,8 @@ def process_job(job_dir: Path, send: bool = True, force_kind: Optional[str] = No
     analysis = analyze(perceived, directive)
     kind = force_kind or analysis.kind
     n_questions = sum(len(t.qa) for t in analysis.topics)
-    if kind == "exam" and not force_kind and n_questions > 1:
+    if (kind == "exam" and not force_kind and n_questions > 1
+            and not looks_like_coding_task(perceived)):
         # The exam solver handles one task; a multi-question quiz is answered
         # question by question in the analysis itself.
         log(f"[ULTRA] {n_questions} questions: answering as a quiz, not a single task")
