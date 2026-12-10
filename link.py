@@ -95,7 +95,9 @@ class UltraService:
     """Owns the on-disk queue and the single worker that processes jobs."""
 
     def __init__(self, jobs_root: Path, processor: Callable[[Path], dict],
-                 secret: Optional[str] = None):
+                 secret: Optional[str] = None,
+                 on_state: Optional[Callable[..., None]] = None):
+        self.on_state = on_state or (lambda **_: None)   # e.g. the menu bar icon
         self.jobs_root = jobs_root
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self.processor = processor
@@ -138,6 +140,8 @@ class UltraService:
             job_dir = self.jobs_root / job_id
             try:
                 _write_status(job_dir, status="processing")
+                self.on_state(working=job_id, queued=self.queue.qsize(),
+                              working_shots=read_status(job_dir).get("shots", "?"))
                 t0 = time.monotonic()
                 result = self.processor(job_dir) or {}
                 _write_status(job_dir, status="done", seconds=round(time.monotonic() - t0, 1),
@@ -146,10 +150,13 @@ class UltraService:
                               title=result.get("title"), answer_text=result.get("answer_text"),
                               telegram_error=result.get("telegram_error"))
                 log.info("job %s done in %.1fs", job_id, time.monotonic() - t0)
+                self.on_state(last=" · ".join(x for x in (
+                    datetime.now().strftime("%H:%M"), result.get("title") or result.get("kind")) if x))
             except Exception as e:
                 log.exception("job %s failed", job_id)
                 _write_status(job_dir, status="error", error=f"{type(e).__name__}: {e}")
             finally:
+                self.on_state(working=None, queued=self.queue.qsize())
                 self.queue.task_done()
 
     def authorized(self, header_value: Optional[str]) -> bool:

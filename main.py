@@ -3718,9 +3718,12 @@ def run_role(role: str) -> None:
     import link
     if role == "ultra":
         import ultra
+        import menubar
+        icon = menubar.start("ultra")
         service = link.UltraService(
             DATA_DIR / "jobs",
-            processor=lambda job_dir: ultra.process_job(job_dir, log=log.info))
+            processor=lambda job_dir: ultra.process_job(job_dir, log=log.info),
+            on_state=(lambda **f: menubar.set_status(role="ultra", **f)) if icon else None)
         httpd = link.serve(service, host=os.getenv("HOMEOSTAT_BIND", "0.0.0.0"))
         log.info("Ultra listening on port %d (backend %s)",
                  httpd.server_address[1], LLMClient.online_backend_label())
@@ -3728,7 +3731,11 @@ def run_role(role: str) -> None:
         return
 
     import mini
+    import menubar
     agent = mini.MiniAgent(DATA_DIR / "outbox")
+    if menubar.start("mini"):
+        agent.status_path = menubar.STATUS
+        agent.status(shots=0)
     while True:
         try:
             ensure_macos_input_monitoring_trust()
@@ -3739,6 +3746,7 @@ def run_role(role: str) -> None:
     agent.resend_pending()
     MacOSHotkeyMonitor(agent.handle).start()
     reachable = agent.client.find()
+    agent.status(ultra=bool(reachable))
     log.info("Mini ready: F6 capture, F7 send, F9 directive. Ultra: %s",
              reachable or f"not reachable now, batches will be processed here "
                            f"({agent.client.last_error})")

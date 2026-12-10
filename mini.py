@@ -133,7 +133,7 @@ class MiniAgent:
         self.lock = threading.Lock()
         self.actions: "queue.Queue[str]" = queue.Queue()
         self.senders: list = []
-        self.bubble: Optional[subprocess.Popen] = None
+        self.status_path: Optional[Path] = None   # data/status.json when the icon runs
 
     # -- batch on disk -------------------------------------------------------
     def _manifest(self, batch: Path) -> dict:
@@ -158,6 +158,8 @@ class MiniAgent:
             self.capture(batch / name)
             manifest["shots"].append({"file": name, **ctx})
             self._save_manifest(batch, manifest)
+            shots = len(manifest["shots"])
+        self.status(shots=shots)
         log.info("captured %s/%s app=%s url=%s", batch.name, name, ctx.get("app"), ctx.get("url"))
 
     def on_directive(self, text: Optional[str] = None) -> None:
@@ -183,14 +185,24 @@ class MiniAgent:
         (batch / "sealed").touch()
         t = threading.Thread(target=self._deliver, args=(batch,), name=f"send-{batch.name}",
                              daemon=True)
-        t.start()
         self.senders.append(t)
+        t.start()
+        self.status(shots=0)
         return t
 
     # -- delivery ------------------------------------------------------------
     def _deliver(self, batch: Path) -> None:
         try:
-            if self.client.find():
+            self._deliver_batch(batch)
+        finally:
+            self.senders = [t for t in self.senders if t is not threading.current_thread()]
+            self.status()
+
+    def _deliver_batch(self, batch: Path) -> None:
+        try:
+            reachable = bool(self.client.find())
+            self.status(ultra=reachable)
+            if reachable:
                 job_id = self.client.submit(batch)
                 log.info("batch %s -> Ultra job %s", batch.name, job_id)
                 self._archive(batch)            # the Ultra has it now
@@ -231,23 +243,29 @@ class MiniAgent:
         tmp = self.last_answer_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(answer, ensure_ascii=False))
         tmp.replace(self.last_answer_path)
+        self.status(last=" · ".join(x for x in (answer["at"], answer["title"]) if x))
         if result.get("telegram_error"):
             log.warning("Telegram failed (%s): the answer is on the clipboard and in fn+F3",
                         result["telegram_error"])
 
     def on_show(self) -> None:
-        """fn+F3: show the last answer in a bubble; again: hide it."""
-        if self.bubble is not None and self.bubble.poll() is None:
-            self.bubble.terminate()
-            self.bubble = None
-            return
+        """fn+F3: show the last answer in a bubble; again: hide it (bubble.py
+        toggles, so the menu bar item and the key share one bubble)."""
         if not self.last_answer_path.exists():
             log.info("fn+F3: no answer yet")
             return
         import sys
-        self.bubble = subprocess.Popen(
+        subprocess.Popen(
             [sys.executable, str(Path(__file__).with_name("bubble.py")), str(self.last_answer_path)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # -- the menu bar icon ---------------------------------------------------
+    def status(self, **fields) -> None:
+        if self.status_path is None:
+            return
+        import menubar
+        alive = [t for t in self.senders if t.is_alive()]
+        menubar.set_status(self.status_path, **{"role": "mini", "sending": len(alive), **fields})
 
     def _archive(self, batch: Path) -> None:
         """Move a delivered batch to data/sent/ so its screenshots (and the
