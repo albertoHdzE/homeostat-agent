@@ -10,7 +10,7 @@ def test_status_merges_and_icon_follows_the_batch(tmp_path):
     st = json.loads(path.read_text())
     v = menubar.describe(st)
     assert (v["symbol"], v["text"], v["pulse"]) == ("circle.hexagongrid.fill", "3", False)
-    assert "Mac Studio connected" in v["lines"]
+    assert "Mac Studio: reached at the last check" in v["lines"]
     v = menubar.describe({**st, "shots": 0, "sending": 1})
     assert v["pulse"] and v["text"] == ""
     v = menubar.describe({**st, "shots": 0, "unread": True})

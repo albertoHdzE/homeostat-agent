@@ -145,9 +145,9 @@ def describe(st: dict) -> dict:
         text = "•"                                   # a new answer waits in the bubble
         lines.append("New answer: fn+F3 to read it")
     if ultra is True:
-        lines.append("Mac Studio connected")
+        lines.append("Mac Studio: reached at the last check")
     elif ultra is False:
-        lines.append("Mac Studio not reachable: answers are made here")
+        lines.append("Mac Studio: not reached at the last check (answers made here)")
     if st.get("last"):
         lines.append(f"Last: {st['last']}")
     return {"symbol": symbol, "text": text, "lines": lines, "pulse": bool(sending)}
