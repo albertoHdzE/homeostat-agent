@@ -184,3 +184,14 @@ def test_telegram_off_in_the_menu_marks_the_batch(tmp_path, monkeypatch):
     agent.on_send().join(timeout=20)
     manifest = json.loads((tmp_path / "sent" / batch.name / "manifest.json").read_text())
     assert manifest["send"] is False
+
+
+def test_mini_rechecks_the_ultra_for_the_menu(tmp_path, monkeypatch):
+    import mini
+    agent = mini.MiniAgent(tmp_path / "outbox", client=link.UltraClient(urls=[], secret="x" * 16),
+                           clipboard=lambda t: None, alert=lambda t: None)
+    agent.status_path = tmp_path / "status.json"
+    monkeypatch.setattr(link.UltraClient, "find", lambda self, timeout=2.0: "http://studio:8765")
+    agent.watch_ultra(every=0.05)
+    time.sleep(0.3)
+    assert json.loads(agent.status_path.read_text())["ultra"] is True

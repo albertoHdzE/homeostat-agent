@@ -298,6 +298,29 @@ class MiniAgent:
         except OSError:
             link.remove_job(batch)
 
+    def watch_ultra(self, every: float = 60.0) -> threading.Thread:
+        """Re-check the Ultra once a minute, so the menu bar says whether it is
+        connected even when it is switched on or off between batches. Uses its
+        own client: a send in progress keeps its connection untouched."""
+        probe = link.UltraClient(urls=self.client.urls, secret=self.client.secret)
+
+        def loop() -> None:
+            was = None
+            while True:
+                time.sleep(every)
+                try:
+                    now = bool(probe.find())
+                except Exception:
+                    now = False
+                if now != was:
+                    log.info("Ultra %s", "connected" if now else f"not reachable ({probe.last_error})")
+                    was = now
+                self.status(ultra=now)
+
+        t = threading.Thread(target=loop, name="ultra-watch", daemon=True)
+        t.start()
+        return t
+
     def resend_pending(self) -> None:
         for batch in sorted(p for p in self.outbox.iterdir() if p.is_dir()):
             if (batch / "sealed").exists():
