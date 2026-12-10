@@ -3744,7 +3744,6 @@ def run_role(role: str) -> None:
             log.error("%s", e)
             time.sleep(30)  # stay alive until permission is granted
     agent.resend_pending()
-    agent.watch_ultra()
     MacOSHotkeyMonitor(agent.handle).start()
     reachable = agent.client.find()
     agent.status(ultra=bool(reachable))
